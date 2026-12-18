@@ -14,6 +14,7 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
+import android.service.notification.StatusBarNotification
 import android.util.Base64
 import io.github.droidmcp.App
 import io.github.droidmcp.a11y.Actions
@@ -50,6 +51,44 @@ class AndroidTools(private val app: App) {
     private suspend fun settled(svc: PilotService, what: String): ToolResult {
         svc.waitIdle()
         return ToolResult.text("$what. Foreground app: ${svc.foregroundPackage() ?: "unknown"}. Call get_screen to see the result.")
+    }
+
+    /** Raw key injection runs through Shizuku, so it needs the same opt-in as the shell tool. */
+    private fun requireShellOptIn(what: String) {
+        if (!app.prefs.shellEnabled) {
+            throw ToolError("The shell tool is off, so $what is not available. Turn on \"Enable shell tool\" in the Droid MCP app first.")
+        }
+    }
+
+    private fun notifSummary(sbn: StatusBarNotification): Pair<String, String> {
+        val ex = sbn.notification.extras
+        val title = ex.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
+        val body = (ex.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)
+            ?: ex.getCharSequence(android.app.Notification.EXTRA_TEXT))?.toString().orEmpty()
+        return title to body
+    }
+
+    /** Waits until the screen matches [text] and [pkg], or [timeoutMs] passes. */
+    private suspend fun awaitCondition(
+        svc: PilotService,
+        text: String?,
+        pkg: String?,
+        gone: Boolean,
+        timeoutMs: Long,
+        start: Long,
+    ): ToolResult {
+        while (true) {
+            val pkgOk = pkg == null || svc.foregroundPackage() == pkg
+            val textOk = text == null || Screen.containsText(svc, text) != gone
+            val elapsed = SystemClock.uptimeMillis() - start
+            if (pkgOk && textOk) return ToolResult.text("Condition met after ${elapsed}ms")
+            if (elapsed >= timeoutMs) {
+                return ToolResult.error(
+                    "Timed out after ${elapsed}ms. Foreground app: ${svc.foregroundPackage()}. Call get_screen to inspect.",
+                )
+            }
+            withTimeoutOrNull(300) { PilotService.events.first() }
+        }
     }
 
     val list: List<ToolDef> = listOf(
@@ -136,10 +175,13 @@ class AndroidTools(private val app: App) {
             val svc = PilotService.require()
             val ref = c.string("ref")
             if (ref != null) {
-                val how = Actions.click(svc, Screen.resolve(ref), long = true)
+                val node = Screen.resolve(ref)
+                guard.confirmIfSensitive("long-press", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                val how = Actions.click(svc, node, long = true)
                 settled(svc, "Long-pressed $ref ($how)")
             } else {
                 val x = c.requireInt("x"); val y = c.requireInt("y")
+                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("long-press", Screen.labelOf(it), appLabel(it.packageName?.toString())) }
                 if (!Actions.tapAt(svc, x, y, (c.int("duration_ms") ?: 800).toLong().coerceIn(300, 5000))) {
                     throw ToolError("Gesture was cancelled")
                 }
@@ -165,7 +207,12 @@ class AndroidTools(private val app: App) {
             val text = c.rawString("text") ?: throw ToolError("Missing required argument 'text'")
             if (text.isEmpty() && c.string("mode") == "append") throw ToolError("Nothing to append")
             val node = c.string("ref")?.let { Screen.resolve(it) }
-            val how = Actions.typeText(svc, node, text, append = c.string("mode") == "append", submit = c.bool("submit") ?: false)
+            val how = Actions.typeText(
+                svc, node, text,
+                append = c.string("mode") == "append",
+                submit = c.bool("submit") ?: false,
+                shellFallback = app.prefs.shellEnabled,
+            )
             settled(svc, "Entered ${text.length} characters ($how)")
         },
 
@@ -211,8 +258,9 @@ class AndroidTools(private val app: App) {
             name = "press_key",
             title = "Press key",
             description = "System navigation and keys: back, home, recents, notifications (open the shade), quick_settings, " +
-                "lock_screen, power_dialog, enter (keyboard action key), volume_up, volume_down. With Shizuku also: " +
-                "wakeup, or any Android key as keycode:<NAME or number>, e.g. keycode:KEYCODE_MEDIA_PLAY_PAUSE.",
+                "lock_screen, power_dialog, enter (keyboard action key), volume_up, volume_down. With Shizuku and the " +
+                "shell tool enabled also: wakeup, or any Android key as keycode:<NAME or number>, e.g. " +
+                "keycode:KEYCODE_MEDIA_PLAY_PAUSE.",
             inputSchema = Schema.obj("key" to Schema.str("Key name"), required = listOf("key")),
         ) { c ->
             val svc = PilotService.require()
@@ -228,15 +276,21 @@ class AndroidTools(private val app: App) {
             )
             when {
                 key in global -> if (!svc.performGlobalAction(global.getValue(key))) throw ToolError("The system refused '$key'")
-                key == "enter" -> if (!Actions.submitIme(null)) throw ToolError("No focused input accepted the action key")
+                key == "enter" -> if (!Actions.submitIme(null, app.prefs.shellEnabled)) {
+                    throw ToolError("No focused input accepted the action key")
+                }
                 key == "volume_up" || key == "volume_down" -> app.getSystemService(AudioManager::class.java).adjustSuggestedStreamVolume(
                     if (key == "volume_up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
                     AudioManager.USE_DEFAULT_STREAM_TYPE, AudioManager.FLAG_SHOW_UI,
                 )
-                key == "wakeup" -> ShizukuShell.exec("input keyevent KEYCODE_WAKEUP", 3000)
+                key == "wakeup" -> {
+                    requireShellOptIn("wakeup")
+                    ShizukuShell.exec("input keyevent KEYCODE_WAKEUP", 3000)
+                }
                 key.startsWith("keycode:") -> {
                     val code = c.requireString("key").substringAfter(':').trim()
                     if (!Regex("[A-Za-z0-9_]+").matches(code)) throw ToolError("Invalid keycode")
+                    requireShellOptIn("raw keycodes")
                     ShizukuShell.exec("input keyevent $code", 3000)
                 }
                 else -> throw ToolError("Unknown key '$key'")
@@ -265,15 +319,7 @@ class AndroidTools(private val app: App) {
             val svc = PilotService.require()
             val q = c.requireString("app").trim()
             val apps = launchableApps()
-            val match = apps.firstOrNull { it.second == q }
-                ?: apps.firstOrNull { it.first.equals(q, ignoreCase = true) }
-                ?: apps.filter { it.first.contains(q, ignoreCase = true) }.let { m ->
-                    when {
-                        m.size == 1 -> m[0]
-                        m.isEmpty() -> throw ToolError("No app matches '$q'. Use list_apps to see what's installed.")
-                        else -> throw ToolError("'$q' is ambiguous: " + m.take(10).joinToString("; ") { "${it.first} (${it.second})" })
-                    }
-                }
+            val match = matchApp(apps, q)
             val intent = pm.getLaunchIntentForPackage(match.second)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
                 ?: throw ToolError("${match.first} has no launcher activity")
             svc.startActivity(intent) // allowed from a bound accessibility service despite background-start limits
@@ -293,15 +339,16 @@ class AndroidTools(private val app: App) {
         ) { c ->
             val svc = PilotService.require()
             val uri = Uri.parse(c.requireString("url"))
-            val scheme = uri.scheme?.lowercase() ?: throw ToolError("URL needs a scheme, e.g. https://")
-            if (scheme == "intent" || scheme == "file" || scheme == "content") throw ToolError("Scheme '$scheme:' is not allowed")
-            if (scheme in setOf("tel", "sms", "smsto", "mms", "mmsto", "mailto")) {
-                guard.confirm("Allow opening $scheme link?", uri.toString())
+            when (urlDecision(uri.scheme)) {
+                UrlDecision.NO_SCHEME -> throw ToolError("URL needs a scheme, e.g. https://")
+                UrlDecision.BLOCK -> throw ToolError("Scheme '${uri.scheme?.lowercase()}:' is not allowed")
+                UrlDecision.CONFIRM -> guard.confirm("Allow opening ${uri.scheme?.lowercase()} link?", uri.toString())
+                UrlDecision.ALLOW -> Unit
             }
             try {
                 svc.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             } catch (e: ActivityNotFoundException) {
-                throw ToolError("No app can open $scheme: links")
+                throw ToolError("No app can open ${uri.scheme?.lowercase()}: links")
             }
             settled(svc, "Opened $uri")
         },
@@ -327,19 +374,7 @@ class AndroidTools(private val app: App) {
                 return@ToolDef ToolResult.text("Screen settled")
             }
             val start = SystemClock.uptimeMillis()
-            while (true) {
-                val pkgOk = pkg == null || svc.foregroundPackage() == pkg
-                val textOk = text == null || Screen.containsText(svc, text) != gone
-                val elapsed = SystemClock.uptimeMillis() - start
-                if (pkgOk && textOk) return@ToolDef ToolResult.text("Condition met after ${elapsed}ms")
-                if (elapsed >= timeout) {
-                    return@ToolDef ToolResult.error(
-                        "Timed out after ${elapsed}ms. Foreground app: ${svc.foregroundPackage()}. Call get_screen to inspect.",
-                    )
-                }
-                withTimeoutOrNull(300) { PilotService.events.first() }
-            }
-            @Suppress("UNREACHABLE_CODE") ToolResult.text("")
+            awaitCondition(svc, text, pkg, gone, timeout, start)
         },
 
         ToolDef(
@@ -362,10 +397,7 @@ class AndroidTools(private val app: App) {
                 .sortedByDescending { it.postTime }
                 .take((c.int("limit") ?: 30).coerceIn(1, 100))
                 .map { sbn ->
-                    val ex = sbn.notification.extras
-                    val title = ex.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
-                    val body = (ex.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)
-                        ?: ex.getCharSequence(android.app.Notification.EXTRA_TEXT))?.toString().orEmpty()
+                    val (title, body) = notifSummary(sbn)
                     "- [${fmt.format(Date(sbn.postTime))}] ${appLabel(sbn.packageName)}: $title — ${body.take(300)}\n  key=${sbn.key}"
                 }
             ToolResult.text(if (items.isEmpty()) "No notifications" else items.joinToString("\n"))
@@ -374,12 +406,20 @@ class AndroidTools(private val app: App) {
         ToolDef(
             name = "dismiss_notification",
             title = "Dismiss notification",
-            description = "Dismiss a notification by the key from read_notifications.",
+            description = "Dismiss a notification by the key from read_notifications. The phone's owner is asked to confirm.",
             inputSchema = Schema.obj("key" to Schema.str("Notification key"), required = listOf("key")),
             destructive = true,
         ) { c ->
             val l = NotifListener.instance ?: throw ToolError("Notification access is not granted.")
-            l.cancelNotification(c.requireString("key"))
+            val key = c.requireString("key")
+            val sbn = l.activeNotifications.orEmpty().firstOrNull { it.key == key }
+            val detail = if (sbn == null) key.take(120) else {
+                val (title, body) = notifSummary(sbn)
+                listOf(appLabel(sbn.packageName).orEmpty(), title, body.take(120)).filter { it.isNotBlank() }
+                    .joinToString(" — ")
+            }
+            guard.confirm("Dismiss a notification?", detail)
+            l.cancelNotification(key)
             ToolResult.text("Dismissed")
         },
 

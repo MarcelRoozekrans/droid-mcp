@@ -74,6 +74,7 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.
+Asks for confirmation like `tap` when the target's label matches the sensitive pattern.
 
 ### `type_text`
 | Argument | Type | Default | |
@@ -83,8 +84,8 @@ Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–50
 | `mode` | `replace` \| `append` | `replace` | |
 | `submit` | bool | false | Presses the keyboard action key afterwards (search, send, go). |
 
-Uses the accessibility "set text" action. If the field rejects it and Shizuku is ready, it falls back to
-`input text`, which supports ASCII only.
+Uses the accessibility "set text" action. If the field rejects it, Shizuku is ready and *Enable shell tool*
+is on, it falls back to `input text`, which supports ASCII only.
 
 ### `scroll`
 | Argument | Type | |
@@ -103,10 +104,10 @@ Tries the directional scroll action, then the generic forward/backward action, t
 | `back`, `home`, `recents` | |
 | `notifications`, `quick_settings` | Pull down the shade. |
 | `lock_screen`, `power_dialog` | |
-| `enter` | The keyboard action key on the focused field. Falls back to `KEYCODE_ENTER` via Shizuku. |
+| `enter` | The keyboard action key on the focused field. Falls back to `KEYCODE_ENTER` via Shizuku when the shell tool is on. |
 | `volume_up`, `volume_down` | |
-| `wakeup` | Needs Shizuku. |
-| `keycode:<NAME or number>` | Needs Shizuku. For example `keycode:KEYCODE_MEDIA_PLAY_PAUSE` or `keycode:85`. |
+| `wakeup` | Needs Shizuku and *Enable shell tool*. |
+| `keycode:<NAME or number>` | Needs Shizuku and *Enable shell tool*. For example `keycode:KEYCODE_MEDIA_PLAY_PAUSE` or `keycode:85`. |
 
 ## Apps and links
 
@@ -142,7 +143,7 @@ Both tools need notification access.
 characters), plus a `key`. Read-only.
 
 ### `dismiss_notification`
-Takes the `key` from `read_notifications`.
+Takes the `key` from `read_notifications`. Asks for confirmation first, showing the app, title and text.
 
 ## Device
 

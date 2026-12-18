@@ -34,10 +34,11 @@ cross-site requests, which a browser can't send without an `Origin` header.
 
 ### Confirmation on the phone
 A high-priority notification asks the owner to **Allow** or **Deny** before:
-- a tap on an element whose label matches the **sensitive pattern** (editable in the app). The default
+- a tap or long press on an element whose label matches the **sensitive pattern** (editable in the app). The default
   covers send/verstuur/stuur, pay/betaal, buy/koop/bestel/afrekenen, transfer/overmaken,
   delete/verwijder, call/bel, install/uninstall, post/publish/plaats/publiceer and subscribe.
 - every `shell` command,
+- dismissing a notification,
 - opening `tel:`, `sms:`, `mms:` or `mailto:` links.
 
 It **fails closed**: no answer within 60 s, or notifications switched off, counts as *Deny*. The model is
@@ -48,8 +49,10 @@ Tool calls are serialized, so while a prompt is waiting the model can't use anot
 shade and tap *Allow*.
 
 ### Least privilege
-`shell` is off by default, and Shizuku is optional. `intent:`, `file:` and `content:` URLs are refused.
-App discovery uses a launcher `<queries>` entry instead of `QUERY_ALL_PACKAGES`.
+`shell` is off by default, and Shizuku is optional. Everything that reaches Shizuku honours the same
+switch: the raw key input in `press_key` (`wakeup`, `keycode:`) and the `input text` / `KEYCODE_ENTER`
+fallbacks in `type_text` and `press_key`. `intent:`, `file:` and `content:` URLs are refused. App discovery
+uses a launcher `<queries>` entry instead of `QUERY_ALL_PACKAGES`.
 
 ### Audit log
 Every tool call is recorded with its arguments (truncated), an ok/error status and its duration, both in the app and in
