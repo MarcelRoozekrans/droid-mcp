@@ -1,0 +1,468 @@
+package io.github.droidmcp.tools
+
+import android.app.KeyguardManager
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
+import android.graphics.Paint
+import android.graphics.RectF
+import android.media.AudioManager
+import android.net.Uri
+import android.os.BatteryManager
+import android.os.Build
+import android.os.PowerManager
+import android.os.SystemClock
+import android.util.Base64
+import io.github.droidmcp.App
+import io.github.droidmcp.a11y.Actions
+import io.github.droidmcp.a11y.NotifListener
+import io.github.droidmcp.a11y.PilotService
+import io.github.droidmcp.a11y.Screen
+import io.github.droidmcp.mcp.Schema
+import io.github.droidmcp.mcp.ToolDef
+import io.github.droidmcp.mcp.ToolError
+import io.github.droidmcp.mcp.ToolResult
+import io.github.droidmcp.server.Guard
+import io.github.droidmcp.server.Net
+import io.github.droidmcp.shizuku.ShizukuShell
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/** The MCP tool surface. Each tool is small; the heavy lifting lives in a11y/. */
+class AndroidTools(private val app: App) {
+    private val guard = Guard(app)
+    private val pm get() = app.packageManager
+
+    private fun appLabel(pkg: String?): String? = pkg?.let {
+        runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
+    }
+
+    private suspend fun settled(svc: PilotService, what: String): ToolResult {
+        svc.waitIdle()
+        return ToolResult.text("$what. Foreground app: ${svc.foregroundPackage() ?: "unknown"}. Call get_screen to see the result.")
+    }
+
+    val list: List<ToolDef> = listOf(
+        ToolDef(
+            name = "get_screen",
+            title = "Read screen",
+            description = "List what is on screen as elements with refs, e.g. " +
+                "[e12] Button \"Send\" #send {tap} @980,2210 (role, label, view id, flags, center point). " +
+                "Use the refs with tap, type_text, long_press and scroll. Call this again after the screen changes.",
+            inputSchema = Schema.obj(
+                "filter" to Schema.str("Only list elements whose text, description or view id contains this (case-insensitive)"),
+                "max_elements" to Schema.int("Maximum number of elements to list (default 200)"),
+                "include_system" to Schema.bool("Also include the status bar and navigation bar (default false)"),
+            ),
+            readOnly = true,
+        ) { c ->
+            val svc = PilotService.require()
+            val snap = Screen.snapshot(svc, c.string("filter"), (c.int("max_elements") ?: 200).coerceIn(10, 1000), c.bool("include_system") ?: false)
+            ToolResult.text(snap.text)
+        },
+
+        ToolDef(
+            name = "screenshot",
+            title = "Screenshot",
+            description = "Capture the screen as a JPEG. Use it for visual content that the element list can't describe " +
+                "(images, maps, games, charts). With mark_elements=true, element refs are drawn on the image and the " +
+                "matching element list is returned too (a fresh snapshot, so earlier refs become stale).",
+            inputSchema = Schema.obj(
+                "max_size" to Schema.int("Longest side in pixels (default 1024, max 2048)"),
+                "quality" to Schema.int("JPEG quality 30-95 (default 70)"),
+                "mark_elements" to Schema.bool("Draw interactive element refs onto the screenshot (default false)"),
+            ),
+            readOnly = true,
+        ) { c ->
+            val svc = PilotService.require()
+            val marked = c.bool("mark_elements") ?: false
+            val snap = if (marked) Screen.snapshot(svc) else null
+            val bmp = svc.screenshot()
+            if (snap != null) drawMarks(bmp, snap)
+            val jpeg = withContext(Dispatchers.Default) {
+                encode(bmp, (c.int("max_size") ?: 1024).coerceIn(256, 2048), (c.int("quality") ?: 70).coerceIn(30, 95))
+            }
+            val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
+            if (snap != null) content += ToolResult.Text(snap.text)
+            ToolResult(content)
+        },
+
+        ToolDef(
+            name = "tap",
+            title = "Tap",
+            description = "Tap an element by ref (preferred) or a screen point (x, y in screen pixels).",
+            inputSchema = Schema.obj(
+                "ref" to Schema.str("Element ref from get_screen, e.g. e12"),
+                "x" to Schema.int("X coordinate (when no ref)"),
+                "y" to Schema.int("Y coordinate (when no ref)"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val ref = c.string("ref")
+            if (ref != null) {
+                val node = Screen.resolve(ref)
+                guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                val how = Actions.click(svc, node)
+                settled(svc, "Tapped $ref ($how)")
+            } else {
+                val x = c.requireInt("x"); val y = c.requireInt("y")
+                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("tap", Screen.labelOf(it), appLabel(it.packageName?.toString())) }
+                if (!Actions.tapAt(svc, x, y)) throw ToolError("Tap gesture was cancelled")
+                settled(svc, "Tapped at $x,$y")
+            }
+        },
+
+        ToolDef(
+            name = "long_press",
+            title = "Long press",
+            description = "Long-press an element by ref, or a screen point.",
+            inputSchema = Schema.obj(
+                "ref" to Schema.str("Element ref from get_screen"),
+                "x" to Schema.int("X coordinate (when no ref)"),
+                "y" to Schema.int("Y coordinate (when no ref)"),
+                "duration_ms" to Schema.int("Press duration for point presses (default 800)"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val ref = c.string("ref")
+            if (ref != null) {
+                val how = Actions.click(svc, Screen.resolve(ref), long = true)
+                settled(svc, "Long-pressed $ref ($how)")
+            } else {
+                val x = c.requireInt("x"); val y = c.requireInt("y")
+                if (!Actions.tapAt(svc, x, y, (c.int("duration_ms") ?: 800).toLong().coerceIn(300, 5000))) {
+                    throw ToolError("Gesture was cancelled")
+                }
+                settled(svc, "Long-pressed at $x,$y")
+            }
+        },
+
+        ToolDef(
+            name = "type_text",
+            title = "Type text",
+            description = "Put text into an input field. Without ref, types into the focused field. " +
+                "mode=replace (default) replaces the content, mode=append adds to it. submit=true presses the " +
+                "keyboard's action key (search/send/go) afterwards.",
+            inputSchema = Schema.obj(
+                "text" to Schema.str("The text to enter"),
+                "ref" to Schema.str("Input element ref from get_screen (default: the focused field)"),
+                "mode" to Schema.str("replace or append (default replace)", listOf("replace", "append")),
+                "submit" to Schema.bool("Press the keyboard action key afterwards (default false)"),
+                required = listOf("text"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val text = c.rawString("text") ?: throw ToolError("Missing required argument 'text'")
+            if (text.isEmpty() && c.string("mode") == "append") throw ToolError("Nothing to append")
+            val node = c.string("ref")?.let { Screen.resolve(it) }
+            val how = Actions.typeText(svc, node, text, append = c.string("mode") == "append", submit = c.bool("submit") ?: false)
+            settled(svc, "Entered ${text.length} characters ($how)")
+        },
+
+        ToolDef(
+            name = "scroll",
+            title = "Scroll",
+            description = "Scroll to reveal more content in a direction. With ref, scrolls that list (or its scrollable " +
+                "parent); otherwise the largest scrollable area on screen.",
+            inputSchema = Schema.obj(
+                "direction" to Schema.str("Which way to reveal more content", listOf("down", "up", "left", "right")),
+                "ref" to Schema.str("Element ref inside the area to scroll"),
+                required = listOf("direction"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val dir = c.requireString("direction").lowercase()
+            if (dir !in setOf("down", "up", "left", "right")) throw ToolError("direction must be down, up, left or right")
+            val how = Actions.scroll(svc, c.string("ref")?.let { Screen.resolve(it) }, dir)
+            settled(svc, "Scrolled $dir ($how)")
+        },
+
+        ToolDef(
+            name = "swipe",
+            title = "Swipe",
+            description = "Swipe from (x1,y1) to (x2,y2) in screen pixels. For lists, prefer scroll.",
+            inputSchema = Schema.obj(
+                "x1" to Schema.int("Start X"), "y1" to Schema.int("Start Y"),
+                "x2" to Schema.int("End X"), "y2" to Schema.int("End Y"),
+                "duration_ms" to Schema.int("Duration (default 300)"),
+                required = listOf("x1", "y1", "x2", "y2"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val ok = Actions.swipe(
+                svc, c.requireInt("x1"), c.requireInt("y1"), c.requireInt("x2"), c.requireInt("y2"),
+                (c.int("duration_ms") ?: 300).toLong(),
+            )
+            if (!ok) throw ToolError("Swipe gesture was cancelled")
+            settled(svc, "Swiped")
+        },
+
+        ToolDef(
+            name = "press_key",
+            title = "Press key",
+            description = "System navigation and keys: back, home, recents, notifications (open the shade), quick_settings, " +
+                "lock_screen, power_dialog, enter (keyboard action key), volume_up, volume_down. With Shizuku also: " +
+                "wakeup, or any Android key as keycode:<NAME or number>, e.g. keycode:KEYCODE_MEDIA_PLAY_PAUSE.",
+            inputSchema = Schema.obj("key" to Schema.str("Key name"), required = listOf("key")),
+        ) { c ->
+            val svc = PilotService.require()
+            val key = c.requireString("key").lowercase().trim()
+            val global = mapOf(
+                "back" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK,
+                "home" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME,
+                "recents" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_RECENTS,
+                "notifications" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS,
+                "quick_settings" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS,
+                "power_dialog" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_POWER_DIALOG,
+                "lock_screen" to android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN,
+            )
+            when {
+                key in global -> if (!svc.performGlobalAction(global.getValue(key))) throw ToolError("The system refused '$key'")
+                key == "enter" -> if (!Actions.submitIme(null)) throw ToolError("No focused input accepted the action key")
+                key == "volume_up" || key == "volume_down" -> app.getSystemService(AudioManager::class.java).adjustSuggestedStreamVolume(
+                    if (key == "volume_up") AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
+                    AudioManager.USE_DEFAULT_STREAM_TYPE, AudioManager.FLAG_SHOW_UI,
+                )
+                key == "wakeup" -> ShizukuShell.exec("input keyevent KEYCODE_WAKEUP", 3000)
+                key.startsWith("keycode:") -> {
+                    val code = c.requireString("key").substringAfter(':').trim()
+                    if (!Regex("[A-Za-z0-9_]+").matches(code)) throw ToolError("Invalid keycode")
+                    ShizukuShell.exec("input keyevent $code", 3000)
+                }
+                else -> throw ToolError("Unknown key '$key'")
+            }
+            settled(svc, "Pressed $key")
+        },
+
+        ToolDef(
+            name = "list_apps",
+            title = "List apps",
+            description = "List launchable apps as 'Label — package'.",
+            inputSchema = Schema.obj("filter" to Schema.str("Only apps whose label or package contains this")),
+            readOnly = true,
+        ) { c ->
+            val f = c.string("filter")?.lowercase()
+            val apps = launchableApps().filter { f == null || it.first.lowercase().contains(f) || it.second.contains(f) }
+            ToolResult.text(if (apps.isEmpty()) "No matching apps" else apps.joinToString("\n") { "${it.first} — ${it.second}" })
+        },
+
+        ToolDef(
+            name = "launch_app",
+            title = "Launch app",
+            description = "Open an app by package name or by (part of) its label, e.g. 'WhatsApp' or 'com.whatsapp'.",
+            inputSchema = Schema.obj("app" to Schema.str("Package name or app label"), required = listOf("app")),
+        ) { c ->
+            val svc = PilotService.require()
+            val q = c.requireString("app").trim()
+            val apps = launchableApps()
+            val match = apps.firstOrNull { it.second == q }
+                ?: apps.firstOrNull { it.first.equals(q, ignoreCase = true) }
+                ?: apps.filter { it.first.contains(q, ignoreCase = true) }.let { m ->
+                    when {
+                        m.size == 1 -> m[0]
+                        m.isEmpty() -> throw ToolError("No app matches '$q'. Use list_apps to see what's installed.")
+                        else -> throw ToolError("'$q' is ambiguous: " + m.take(10).joinToString("; ") { "${it.first} (${it.second})" })
+                    }
+                }
+            val intent = pm.getLaunchIntentForPackage(match.second)?.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+                ?: throw ToolError("${match.first} has no launcher activity")
+            svc.startActivity(intent) // allowed from a bound accessibility service despite background-start limits
+            val start = SystemClock.uptimeMillis()
+            while (svc.foregroundPackage() != match.second && SystemClock.uptimeMillis() - start < 5000) {
+                withTimeoutOrNull(250) { PilotService.events.first() }
+            }
+            settled(svc, "Launched ${match.first} (${match.second})")
+        },
+
+        ToolDef(
+            name = "open_url",
+            title = "Open URL",
+            description = "Open a URL or deep link with the default handler: https:// pages, geo:, app deep links. " +
+                "tel:, sms: and mailto: links ask the user for confirmation first.",
+            inputSchema = Schema.obj("url" to Schema.str("The URL or URI"), required = listOf("url")),
+        ) { c ->
+            val svc = PilotService.require()
+            val uri = Uri.parse(c.requireString("url"))
+            val scheme = uri.scheme?.lowercase() ?: throw ToolError("URL needs a scheme, e.g. https://")
+            if (scheme == "intent" || scheme == "file" || scheme == "content") throw ToolError("Scheme '$scheme:' is not allowed")
+            if (scheme in setOf("tel", "sms", "smsto", "mms", "mmsto", "mailto")) {
+                guard.confirm("Allow opening $scheme link?", uri.toString())
+            }
+            try {
+                svc.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            } catch (e: ActivityNotFoundException) {
+                throw ToolError("No app can open $scheme: links")
+            }
+            settled(svc, "Opened $uri")
+        },
+
+        ToolDef(
+            name = "wait_for",
+            title = "Wait for",
+            description = "Wait until text appears (or disappears with gone=true) and/or an app is in the foreground. " +
+                "With neither text nor package, waits until the screen stops changing.",
+            inputSchema = Schema.obj(
+                "text" to Schema.str("Text to look for (case-insensitive substring)"),
+                "gone" to Schema.bool("Wait for the text to disappear instead (default false)"),
+                "package" to Schema.str("Package that must be in the foreground"),
+                "timeout_ms" to Schema.int("Maximum wait (default 10000, max 60000)"),
+            ),
+            readOnly = true,
+        ) { c ->
+            val svc = PilotService.require()
+            val text = c.string("text"); val pkg = c.string("package"); val gone = c.bool("gone") ?: false
+            val timeout = (c.int("timeout_ms") ?: 10_000).toLong().coerceIn(100, 60_000)
+            if (text == null && pkg == null) {
+                svc.waitIdle(quietMs = 500, maxMs = timeout)
+                return@ToolDef ToolResult.text("Screen settled")
+            }
+            val start = SystemClock.uptimeMillis()
+            while (true) {
+                val pkgOk = pkg == null || svc.foregroundPackage() == pkg
+                val textOk = text == null || Screen.containsText(svc, text) != gone
+                val elapsed = SystemClock.uptimeMillis() - start
+                if (pkgOk && textOk) return@ToolDef ToolResult.text("Condition met after ${elapsed}ms")
+                if (elapsed >= timeout) {
+                    return@ToolDef ToolResult.error(
+                        "Timed out after ${elapsed}ms. Foreground app: ${svc.foregroundPackage()}. Call get_screen to inspect.",
+                    )
+                }
+                withTimeoutOrNull(300) { PilotService.events.first() }
+            }
+            @Suppress("UNREACHABLE_CODE") ToolResult.text("")
+        },
+
+        ToolDef(
+            name = "read_notifications",
+            title = "Read notifications",
+            description = "List current notifications: app, title, text, time, and a key for dismiss_notification.",
+            inputSchema = Schema.obj(
+                "limit" to Schema.int("Maximum notifications (default 30)"),
+                "app" to Schema.str("Only notifications from this package"),
+            ),
+            readOnly = true,
+        ) { c ->
+            val l = NotifListener.instance ?: throw ToolError(
+                "Notification access is not granted. Enable it for Droid MCP in the app's setup screen.",
+            )
+            val fmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US)
+            val filter = c.string("app")
+            val items = l.activeNotifications.orEmpty()
+                .filter { it.packageName != app.packageName && (filter == null || it.packageName == filter) }
+                .sortedByDescending { it.postTime }
+                .take((c.int("limit") ?: 30).coerceIn(1, 100))
+                .map { sbn ->
+                    val ex = sbn.notification.extras
+                    val title = ex.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString().orEmpty()
+                    val body = (ex.getCharSequence(android.app.Notification.EXTRA_BIG_TEXT)
+                        ?: ex.getCharSequence(android.app.Notification.EXTRA_TEXT))?.toString().orEmpty()
+                    "- [${fmt.format(Date(sbn.postTime))}] ${appLabel(sbn.packageName)}: $title — ${body.take(300)}\n  key=${sbn.key}"
+                }
+            ToolResult.text(if (items.isEmpty()) "No notifications" else items.joinToString("\n"))
+        },
+
+        ToolDef(
+            name = "dismiss_notification",
+            title = "Dismiss notification",
+            description = "Dismiss a notification by the key from read_notifications.",
+            inputSchema = Schema.obj("key" to Schema.str("Notification key"), required = listOf("key")),
+            destructive = true,
+        ) { c ->
+            val l = NotifListener.instance ?: throw ToolError("Notification access is not granted.")
+            l.cancelNotification(c.requireString("key"))
+            ToolResult.text("Dismissed")
+        },
+
+        ToolDef(
+            name = "device_info",
+            title = "Device info",
+            description = "Phone model, Android version, screen size, battery, lock and screen state, network addresses, " +
+                "and which optional capabilities (notifications, Shizuku) are available.",
+            inputSchema = Schema.obj(),
+            readOnly = true,
+        ) { _ ->
+            val svc = PilotService.instance
+            val bm = app.getSystemService(BatteryManager::class.java)
+            val size = svc?.screenSize()
+            val lines = listOf(
+                "device: ${Build.MANUFACTURER} ${Build.MODEL}, Android ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})",
+                "screen: ${size?.let { "${it.x}x${it.y}" } ?: "unknown"}, on=${app.getSystemService(PowerManager::class.java).isInteractive}, " +
+                    "locked=${app.getSystemService(KeyguardManager::class.java).isKeyguardLocked}",
+                "battery: ${bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)}%, charging=${bm.isCharging}",
+                "foreground app: ${svc?.foregroundPackage() ?: "unknown"}",
+                "accessibility service: ${if (svc != null) "running" else "NOT running"}",
+                "notification access: ${if (NotifListener.instance != null) "yes" else "no"}",
+                "shizuku: ${ShizukuShell.status().label}, shell tool: ${if (app.prefs.shellEnabled) "enabled" else "disabled"}",
+                "network: " + Net.addresses().joinToString(", ") { "${it.first} ${it.second}" },
+            )
+            ToolResult.text(lines.joinToString("\n"))
+        },
+
+        ToolDef(
+            name = "shell",
+            title = "Shell command",
+            description = "Run a shell command with ADB-level (shell user) privileges through Shizuku, e.g. " +
+                "'pm list packages', 'am start …', 'settings get …', 'dumpsys battery'. Every call asks the phone's " +
+                "owner for confirmation. Returns exit code and combined output (max 64 KB).",
+            inputSchema = Schema.obj(
+                "command" to Schema.str("Command for sh -c"),
+                "timeout_ms" to Schema.int("Timeout (default 15000, max 120000)"),
+                required = listOf("command"),
+            ),
+            destructive = true,
+            sensitive = true,
+        ) { c ->
+            ToolResult.text(ShizukuShell.exec(c.requireString("command"), (c.int("timeout_ms") ?: 15_000).coerceIn(500, 120_000)))
+        },
+    )
+
+    // -----------------------------------------------------------------------------------------
+
+    private fun launchableApps(): List<Pair<String, String>> {
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        @Suppress("DEPRECATION")
+        return pm.queryIntentActivities(intent, 0)
+            .map { it.loadLabel(pm).toString() to it.activityInfo.packageName }
+            .distinctBy { it.second }
+            .sortedBy { it.first.lowercase() }
+    }
+
+    private fun drawMarks(bmp: Bitmap, snap: Screen.Snapshot) {
+        val canvas = Canvas(bmp)
+        val scale = max(1f, bmp.width / 1080f)
+        val box = Paint().apply { style = Paint.Style.STROKE; strokeWidth = 3f * scale; color = Color.rgb(230, 30, 90); isAntiAlias = true }
+        val bg = Paint().apply { style = Paint.Style.FILL; color = Color.rgb(230, 30, 90) }
+        val txt = Paint().apply { color = Color.WHITE; textSize = 26f * scale; isAntiAlias = true; isFakeBoldText = true }
+        for (e in snap.elements) {
+            if (!e.interactive) continue
+            canvas.drawRect(RectF(e.bounds), box)
+            val w = txt.measureText(e.ref) + 10 * scale
+            val h = txt.textSize + 6 * scale
+            val left = e.bounds.left.toFloat()
+            val top = (e.bounds.top - h).coerceAtLeast(0f)
+            canvas.drawRect(left, top, left + w, top + h, bg)
+            canvas.drawText(e.ref, left + 5 * scale, top + h - 7 * scale, txt)
+        }
+    }
+
+    private fun encode(src: Bitmap, maxSize: Int, quality: Int): String {
+        val longest = max(src.width, src.height)
+        val bmp = if (longest > maxSize) {
+            val f = maxSize.toFloat() / longest
+            Bitmap.createScaledBitmap(src, (src.width * f).roundToInt(), (src.height * f).roundToInt(), true)
+        } else src
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
+    }
+}

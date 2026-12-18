@@ -1,0 +1,173 @@
+package io.github.droidmcp.mcp
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.addJsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import kotlinx.serialization.json.putJsonArray
+import kotlinx.serialization.json.putJsonObject
+
+/** Hooks for policy (confirmation, audit) around every tool call. */
+interface ToolGate {
+    /** Return a denial reason to block the call, or null to allow it. */
+    suspend fun authorize(tool: ToolDef, call: ToolCall): String? = null
+    fun completed(tool: ToolDef, call: ToolCall, result: ToolResult, millis: Long) {}
+
+    object AllowAll : ToolGate
+}
+
+/**
+ * Transport-independent MCP server core: JSON-RPC 2.0 in, JSON-RPC 2.0 out.
+ * Only the "tools" capability is offered.
+ *
+ * Tool calls run one at a time (a global mutex). That keeps phone input sane and means
+ * nothing else can act on the screen while the user is answering a confirmation prompt.
+ */
+class McpDispatcher(
+    private val serverName: String,
+    private val serverVersion: String,
+    private val instructions: String,
+    private val tools: () -> List<ToolDef>,
+    private val gate: ToolGate = ToolGate.AllowAll,
+) {
+    private val callLock = Mutex()
+
+    companion object {
+        val SUPPORTED_VERSIONS = listOf("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+        const val PARSE_ERROR = -32700
+        const val INVALID_REQUEST = -32600
+        const val METHOD_NOT_FOUND = -32601
+        const val INVALID_PARAMS = -32602
+        const val INTERNAL_ERROR = -32603
+
+        fun error(id: JsonElement?, code: Int, message: String) = buildJsonObject {
+            put("jsonrpc", "2.0")
+            put("id", id ?: JsonNull)
+            putJsonObject("error") { put("code", code); put("message", message) }
+        }
+    }
+
+    fun isInitialize(msg: JsonElement): Boolean =
+        msg is JsonObject && (msg["method"] as? JsonPrimitive)?.contentOrNull == "initialize"
+
+    /** Handles one message. Returns null for notifications and client responses. */
+    suspend fun handle(msg: JsonElement): JsonObject? {
+        if (msg !is JsonObject) return error(null, INVALID_REQUEST, "Invalid Request")
+        val id = msg["id"]
+        val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
+            ?: return if (msg.containsKey("result") || msg.containsKey("error")) null
+            else error(id, INVALID_REQUEST, "Missing method")
+        if (id == null) return null // notification (notifications/initialized, cancelled, ...)
+
+        val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
+        return try {
+            when (method) {
+                "initialize" -> result(id, initialize(params))
+                "ping" -> result(id, JsonObject(emptyMap()))
+                "tools/list" -> result(id, listTools())
+                "tools/call" -> callTool(id, params)
+                "resources/list" -> result(id, buildJsonObject { putJsonArray("resources") {} })
+                "resources/templates/list" -> result(id, buildJsonObject { putJsonArray("resourceTemplates") {} })
+                "prompts/list" -> result(id, buildJsonObject { putJsonArray("prompts") {} })
+                else -> error(id, METHOD_NOT_FOUND, "Method not found: $method")
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error(id, INTERNAL_ERROR, e.message ?: e.javaClass.simpleName)
+        }
+    }
+
+    private fun result(id: JsonElement, result: JsonObject) = buildJsonObject {
+        put("jsonrpc", "2.0"); put("id", id); put("result", result)
+    }
+
+    private fun initialize(params: JsonObject): JsonObject {
+        val requested = (params["protocolVersion"] as? JsonPrimitive)?.contentOrNull
+        val version = if (requested in SUPPORTED_VERSIONS) requested!! else SUPPORTED_VERSIONS.first()
+        return buildJsonObject {
+            put("protocolVersion", version)
+            putJsonObject("capabilities") { putJsonObject("tools") { put("listChanged", false) } }
+            putJsonObject("serverInfo") {
+                put("name", serverName); put("title", "Droid MCP"); put("version", serverVersion)
+            }
+            put("instructions", instructions)
+        }
+    }
+
+    private fun listTools() = buildJsonObject {
+        putJsonArray("tools") {
+            tools().forEach { t ->
+                addJsonObject {
+                    put("name", t.name)
+                    put("title", t.title)
+                    put("description", t.description)
+                    put("inputSchema", t.inputSchema)
+                    putJsonObject("annotations") {
+                        put("title", t.title)
+                        put("readOnlyHint", t.readOnly)
+                        put("destructiveHint", t.destructive)
+                        put("openWorldHint", false)
+                    }
+                }
+            }
+        }
+    }
+
+    private suspend fun callTool(id: JsonElement, params: JsonObject): JsonObject {
+        val name = params["name"]?.jsonPrimitive?.contentOrNull
+            ?: return error(id, INVALID_PARAMS, "Missing tool name")
+        val tool = tools().firstOrNull { it.name == name }
+            ?: return error(id, INVALID_PARAMS, "Unknown tool: $name")
+        val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
+        val call = ToolCall(name, args)
+
+        val res = callLock.withLock {
+            val started = System.nanoTime()
+            val r = try {
+                gate.authorize(tool, call)?.let { ToolResult.error(it) } ?: tool.handler(call)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ToolError) {
+                ToolResult.error(e.message ?: "Tool failed")
+            } catch (e: Exception) {
+                ToolResult.error("Internal error in $name: ${e.javaClass.simpleName}: ${e.message}")
+            }
+            gate.completed(tool, call, r, (System.nanoTime() - started) / 1_000_000)
+            r
+        }
+        return result(id, res.toJson())
+    }
+
+    /** Processes a POST body: a single message or (pre-2025-06-18) a batch. */
+    suspend fun handleBody(body: JsonElement): JsonElement? = when (body) {
+        is JsonArray -> {
+            if (body.isEmpty()) error(null, INVALID_REQUEST, "Empty batch")
+            else body.mapNotNull { handle(it) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
+        }
+        else -> handle(body)
+    }
+}
+
+fun ToolResult.toJson() = buildJsonObject {
+    putJsonArray("content") {
+        content.forEach { c ->
+            addJsonObject {
+                when (c) {
+                    is ToolResult.Text -> { put("type", "text"); put("text", c.text) }
+                    is ToolResult.Image -> { put("type", "image"); put("data", c.base64); put("mimeType", c.mimeType) }
+                }
+            }
+        }
+    }
+    put("isError", isError)
+}

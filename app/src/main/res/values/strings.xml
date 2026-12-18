@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Droid MCP</string>
+    <string name="a11y_label">Droid MCP</string>
+    <string name="a11y_description">Lets your AI assistant read the screen and operate this phone through the Droid MCP server. It can see everything on screen, including messages and passwords you type, and can tap and type on your behalf. Only enable this if you set up Droid MCP yourself.</string>
+</resources>
