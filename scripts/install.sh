@@ -174,14 +174,16 @@ BIND=LOCALHOST; [ "$MODE" = tailscale ] && BIND=TAILSCALE
 adb shell am start -n "$PKG/.ui.MainActivity" >/dev/null
 sleep 2
 START_FLAG=false; [ "$START" = 1 ] && START_FLAG=true
-BC="$(sh_ am broadcast -n "$PKG/.server.AdbSetupReceiver" -a io.github.droidmcp.ADB_SETUP \
-        --es bind "$BIND" --ei port "$PORT" --ez start "$START_FLAG")"
-DATA="$(printf '%s\n' "$BC" | sed -n 's/.*data="\(.*\)".*/\1/p' | head -n1)"
+# content call runs as the shell uid, which the provider checks with Binder.getCallingUid().
+RESP="$(sh_ content call --uri "content://$PKG.setup" --method configure \
+        --arg "bind=$BIND,port=$PORT,start=$START_FLAG")"
+DATA="$(printf '%s\n' "$RESP" | sed -n 's/.*Bundle\[{\(.*\)}\].*/\1/p' | head -n1)"
 case "$DATA" in
-  token=*) ;;
-  *) printf '%s\n' "$BC" >&2; die "the app did not answer. Open it once on the phone and retry" ;;
+  *error=*) die "the app refused the setup: ${DATA#*error=}" ;;
+  *token=*) ;;
+  *) printf '%s\n' "$RESP" >&2; die "the app did not answer. Open it once on the phone and retry" ;;
 esac
-TOKEN="$(printf '%s\n' "$DATA" | sed -n 's/.*token=\([^ ]*\).*/\1/p')"
+TOKEN="$(printf '%s\n' "$DATA" | tr ',' '\n' | sed -n 's/^ *token=\(.*\)$/\1/p' | head -n1)"
 ok "mode $BIND, port $PORT"
 
 # ---- 5. connectivity --------------------------------------------------------------------------

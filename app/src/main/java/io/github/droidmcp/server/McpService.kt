@@ -106,7 +106,13 @@ class McpService : Service() {
             _state.value = State(true, "Listening on $url")
             goForeground("Listening on $url")
         } catch (e: Exception) {
-            fail("Could not start server: ${e.message}")
+            val msg = "Could not start server: ${e.message}"
+            if (explicit) fail(msg) else {
+                // A network-triggered bind can fail when the address vanishes mid-start. Stay alive
+                // so the next network callback retries, instead of unregistering and never recovering.
+                _state.value = State(false, msg)
+                goForeground(msg)
+            }
         }
     }
 
