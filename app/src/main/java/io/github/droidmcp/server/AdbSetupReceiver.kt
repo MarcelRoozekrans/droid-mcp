@@ -32,8 +32,7 @@ class AdbSetupReceiver : BroadcastReceiver() {
         }
         if (intent.getBooleanExtra("start", false)) {
             prefs.serverEnabled = true
-            McpService.stop(context)
-            McpService.start(context)
+            McpService.restart(context)
         }
 
         resultCode = Activity.RESULT_OK

@@ -214,10 +214,7 @@ class MainActivity : Activity() {
     }
 
     private fun restartIfRunning() {
-        if (prefs.serverEnabled) {
-            McpService.stop(this)
-            root.postDelayed({ McpService.start(this) }, 600)
-        }
+        if (prefs.serverEnabled) McpService.restart(this)
     }
 
     private fun isA11yEnabled(): Boolean {
