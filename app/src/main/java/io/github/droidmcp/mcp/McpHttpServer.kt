@@ -41,7 +41,7 @@ class McpHttpServer(
     private val json = Json { encodeDefaults = true }
 
     fun start() {
-        engine = embeddedServer(CIO, port = port, host = host) {
+        val server = embeddedServer(CIO, port = port, host = host) {
             routing {
                 get("/health") { call.respondText("ok") }
                 route("/mcp") {
@@ -60,7 +60,16 @@ class McpHttpServer(
                     }
                 }
             }
-        }.start(wait = false)
+        }
+        engine = server
+        try {
+            server.start(wait = false)
+        } catch (e: Exception) {
+            // A failed bind leaves Ktor's application and shutdown hook behind unless it is stopped.
+            engine = null
+            runCatching { server.stop(gracePeriodMillis = 0, timeoutMillis = 500) }
+            throw e
+        }
         log("MCP server listening on http://$host:$port/mcp")
     }
 
