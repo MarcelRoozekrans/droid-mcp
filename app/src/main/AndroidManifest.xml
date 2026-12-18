@@ -72,6 +72,16 @@
 
         <receiver android:name=".server.ConfirmReceiver" android:exported="false" />
 
+        <!-- Used by scripts/install.sh. DUMP is held by the adb shell only, so other apps can't call it. -->
+        <receiver
+            android:name=".server.AdbSetupReceiver"
+            android:exported="true"
+            android:permission="android.permission.DUMP">
+            <intent-filter>
+                <action android:name="io.github.droidmcp.ADB_SETUP" />
+            </intent-filter>
+        </receiver>
+
         <receiver android:name=".server.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />
