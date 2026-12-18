@@ -57,8 +57,7 @@ class Prefs(ctx: Context) {
         get() = p.getBoolean("boot", false)
         set(v) = p.edit().putBoolean("boot", v).apply()
 
-    fun sensitiveRegex(): Regex = runCatching { Regex(sensitivePattern, RegexOption.IGNORE_CASE) }
-        .getOrElse { Regex(DEFAULT_PATTERN, RegexOption.IGNORE_CASE) }
+    fun sensitiveRegex(): Regex = regexFor(sensitivePattern)
 
     companion object {
         // English + Dutch verbs for actions with real-world consequences.
@@ -66,6 +65,10 @@ class Prefs(ctx: Context) {
             "\\b(send|pay|buy|purchase|order|checkout|transfer|delete|call|install|uninstall|" +
                 "post|publish|subscribe|verstuur|verzend|stuur|betaal|betalen|koop|kopen|bestel|" +
                 "afrekenen|overmaken|verwijder|verwijderen|bel|bellen|plaats|publiceer)\\b"
+
+        /** Compiles an owner-supplied pattern, falling back to [DEFAULT_PATTERN] when it's invalid. */
+        fun regexFor(pattern: String): Regex = runCatching { Regex(pattern, RegexOption.IGNORE_CASE) }
+            .getOrElse { Regex(DEFAULT_PATTERN, RegexOption.IGNORE_CASE) }
     }
 }
 
@@ -81,7 +84,8 @@ object Net {
 
     fun tailscaleAddress(): String? = addresses().map { it.second }.firstOrNull { isCgnat(it) }
 
-    private fun isCgnat(ip: String): Boolean {
+    /** True for the Tailscale CGNAT range 100.64.0.0/10. */
+    internal fun isCgnat(ip: String): Boolean {
         val parts = ip.split('.').mapNotNull { it.toIntOrNull() }
         return parts.size == 4 && parts[0] == 100 && parts[1] in 64..127
     }

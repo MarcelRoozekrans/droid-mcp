@@ -21,11 +21,7 @@ class AndroidGate(private val app: App) : ToolGate {
     }
 
     override fun completed(tool: ToolDef, call: ToolCall, result: ToolResult, millis: Long) {
-        val args = call.args.entries.joinToString(", ") { (k, v) ->
-            // Typed text may be private: log its length, not its content.
-            if (tool.name == "type_text" && k == "text") "text=<${v.toString().length - 2} chars>"
-            else "$k=${v.toString().take(80)}"
-        }
+        val args = auditArgs(tool.name, call.args)
         val status = if (result.isError) "ERROR" else "ok"
         app.audit.add("${tool.name}($args) → $status ${millis}ms")
     }
@@ -38,10 +34,11 @@ class AndroidGate(private val app: App) : ToolGate {
 /** Per-target confirmation for taps on elements like "Send" or "Betalen". */
 class Guard(private val app: App) {
     suspend fun confirmIfSensitive(action: String, label: String?, where: String?) {
-        if (!app.prefs.confirmSensitive || label.isNullOrBlank()) return
-        if (!app.prefs.sensitiveRegex().containsMatchIn(label)) return
+        val prefs = app.prefs
+        val target = label?.takeIf { it.isNotBlank() } ?: return
+        if (!prefs.confirmSensitive || !isSensitiveLabel(target, prefs.sensitiveRegex())) return
         val ok = app.confirm.request(
-            "Allow: $action “${label.take(60)}”?",
+            "Allow: $action “${target.take(60)}”?",
             "Requested by the MCP client${where?.let { " in $it" } ?: ""}.",
         )
         if (!ok) throw ToolError(AndroidGate.DENIED)
@@ -52,3 +49,7 @@ class Guard(private val app: App) {
         if (!app.confirm.request(title, detail)) throw ToolError(AndroidGate.DENIED)
     }
 }
+
+/** True when [label] names an action with real-world consequences. */
+internal fun isSensitiveLabel(label: String?, regex: Regex): Boolean =
+    !label.isNullOrBlank() && regex.containsMatchIn(label)
