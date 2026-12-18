@@ -23,6 +23,22 @@ Install it by opening the APK on the phone, or with `adb install app-release.apk
 > Building yourself? Configure your own signing key (see [development.md](development.md#signing)).
 > Android only installs an update over an existing install when both are signed with the same key.
 
+### Or: install and configure over adb
+
+With USB debugging on and the phone plugged in, `scripts/install.sh` (bash; Git Bash on Windows) does steps 1 to 5 for you:
+it installs the APK, grants the permissions adb is allowed to grant, enables the accessibility service and
+notification access, starts the server, forwards the port and prints the `claude mcp add` command.
+
+```bash
+./gradlew assembleDebug            # or pass --apk path/to/droid-mcp.apk
+scripts/install.sh                 # USB: server on 127.0.0.1 + adb forward
+scripts/install.sh --mode tailscale
+```
+
+Some phones refuse adb access to security settings. On Xiaomi/HyperOS, turn on *USB debugging (Security settings)*
+(and *Install via USB*) in Developer options. Whatever adb is not allowed to do, the script lists at the end so
+you can do it by hand as described below. Run `scripts/install.sh --help` for all options.
+
 ## 2. Grant permissions
 
 Open **Droid MCP**. The setup screen shows a status line for each item.

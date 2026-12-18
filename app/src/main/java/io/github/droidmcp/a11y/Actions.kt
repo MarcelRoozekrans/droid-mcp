@@ -46,7 +46,14 @@ object Actions {
     }
 
     /** Sets text in an input. Returns how it was done. */
-    suspend fun typeText(svc: PilotService, target: AccessibilityNodeInfo?, text: String, append: Boolean, submit: Boolean): String {
+    suspend fun typeText(
+        svc: PilotService,
+        target: AccessibilityNodeInfo?,
+        text: String,
+        append: Boolean,
+        submit: Boolean,
+        shellFallback: Boolean,
+    ): String {
         val node = target ?: svc.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
             ?: throw ToolError("No input field is focused. Pass the ref of an Input from get_screen.")
         val field = if (node.isEditable) node else findEditable(node)
@@ -63,27 +70,29 @@ object Actions {
         }
         var how = "set text"
         if (!field.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)) {
-            if (ShizukuShell.isReady()) {
-                field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                if (!append && existing.isNotEmpty()) {
-                    // Move to end, then one DEL (keycode 67) per existing character.
-                    val dels = List(existing.length.coerceAtMost(500)) { "67" }.joinToString(" ")
-                    ShizukuShell.exec("input keyevent KEYCODE_MOVE_END && input keyevent $dels", 10_000)
-                }
-                ShizukuShell.exec("input text ${shellInputText(text)}", 10_000)
-                how = "shell input text"
-            } else {
+            if (!ShizukuShell.isReady()) {
                 throw ToolError("This field rejected text input. Enabling Shizuku gives a keyboard-level fallback.")
             }
+            if (!shellFallback) {
+                throw ToolError("This field rejected text input. The shell tool is off, so the Shizuku fallback is unavailable.")
+            }
+            field.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+            if (!append && existing.isNotEmpty()) {
+                // Move to end, then one DEL (keycode 67) per existing character.
+                val dels = List(existing.length.coerceAtMost(500)) { "67" }.joinToString(" ")
+                ShizukuShell.exec("input keyevent KEYCODE_MOVE_END && input keyevent $dels", 10_000)
+            }
+            ShizukuShell.exec("input text ${shellInputText(text)}", 10_000)
+            how = "shell input text"
         }
-        if (submit) how += if (submitIme(field)) " + submit" else " (submit failed)"
+        if (submit) how += if (submitIme(field, shellFallback)) " + submit" else " (submit failed)"
         return how
     }
 
-    suspend fun submitIme(field: AccessibilityNodeInfo?): Boolean {
+    suspend fun submitIme(field: AccessibilityNodeInfo?, shellFallback: Boolean): Boolean {
         val f = field ?: PilotService.instance?.findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
         if (f != null && f.performAction(AccessibilityAction.ACTION_IME_ENTER.id)) return true
-        if (ShizukuShell.isReady()) {
+        if (shellFallback && ShizukuShell.isReady()) {
             ShizukuShell.exec("input keyevent KEYCODE_ENTER", 3000)
             return true
         }

@@ -31,6 +31,7 @@ app/src/main/
       Tools.kt             ToolDef, ToolCall (typed args), ToolResult, Schema builder
       McpDispatcher.kt     JSON-RPC handling, version negotiation, serialized tool calls, ToolGate
       McpHttpServer.kt     Streamable HTTP over Ktor CIO: auth, origin check, sessions
+      SessionStore.kt      session ids with a sliding expiry and a cap
     a11y/
       PilotService.kt      AccessibilityService: events, idle detection, gestures, screenshots
       Screen.kt            accessibility tree → element list with refs
@@ -42,7 +43,7 @@ app/src/main/
     ui/MainActivity.kt     setup screen
   aidl/…/IShellService.aidl
   res/xml/accessibility_config.xml
-app/src/test/…/mcp/McpTest.kt
+app/src/test/…/            JVM tests: transport, sessions, argument coercion, shell quoting, sensitive policy
 ```
 
 ## Adding a tool
@@ -76,14 +77,26 @@ Guidelines:
 
 ## Tests
 
-`McpTest` runs on the JVM:
+`./gradlew testDebugUnitTest` runs the JVM suite. Most classes are plain JUnit; the ones that need Android
+objects (prefs, audit log, notifications) use Robolectric.
 
-- dispatcher behaviour: version negotiation, notifications, tool listing, success, error and denial
-  results, protocol errors, batches,
-- the real HTTP server on a random port: 401 without a token, the full session flow, 202 for
-  notifications, 404 for an unknown session, 400 for bad JSON, 403 for a foreign origin, 405 for GET.
+| Test | Covers |
+|---|---|
+| `McpTest` | dispatcher and the real HTTP server: version negotiation, `tools/list`, results, batches, auth, sessions, origin checks |
+| `SessionStoreTest` | expiry, the LRU cap, removal, concurrent creates |
+| `ToolCallTest` | argument coercion and its error messages |
+| `SchemaTest` | the input schemas sent to clients |
+| `McpHttpServerTest` | origin checks and constant-time token comparison |
+| `ActionsTest` | `shellInputText` quoting and the ASCII limit |
+| `SensitivePolicyTest`, `PrefsTest` | the sensitive pattern, and the stored defaults and token |
+| `AppMatchTest` | how `launch_app` resolves a query |
+| `UrlPolicyTest` | which URL schemes are allowed, confirmed or refused |
+| `AuditFormatTest`, `AuditLogTest` | audit lines, redaction of typed text, the 200-entry tail |
+| `ConfirmationManagerTest` | fail-closed confirmations, allow and deny pass-through |
+| `NetTest` | CGNAT detection for the Tailscale bind address |
 
-Android-side code (accessibility, gestures, Shizuku) needs a device. A good manual smoke test:
+Android-side code still needs a device: the accessibility service, gestures, screenshots, Shizuku and the
+service lifecycle. A good manual smoke test:
 
 1. Connect MCP Inspector.
 2. Run `device_info`, then `get_screen` on the home screen.
@@ -93,31 +106,41 @@ Android-side code (accessibility, gestures, Shizuku) needs a device. A good manu
 
 ## Signing
 
-The release build type falls back to the debug key, so `assembleRelease` works out of the box. For builds
-you share, create a keystore and configure it:
+`assembleRelease` works out of the box: without a key it signs with the debug key. For builds you share,
+create a keystore and point the build at it:
 
 ```bash
 keytool -genkeypair -v -keystore droidmcp.jks -alias droidmcp -keyalg RSA -keysize 4096 -validity 10000
+
+export DROIDMCP_KEYSTORE="$PWD/droidmcp.jks"
+export DROIDMCP_KEYSTORE_PASSWORD=…
+export DROIDMCP_KEY_ALIAS=droidmcp
+export DROIDMCP_KEY_PASSWORD=…
+./gradlew assembleRelease
 ```
 
-```kotlin
-// app/build.gradle.kts
-android {
-    signingConfigs {
-        create("release") {
-            storeFile = file(System.getenv("DROIDMCP_KEYSTORE") ?: "../droidmcp.jks")
-            storePassword = System.getenv("DROIDMCP_KEYSTORE_PASSWORD")
-            keyAlias = "droidmcp"
-            keyPassword = System.getenv("DROIDMCP_KEY_PASSWORD")
-        }
-    }
-    buildTypes { release { signingConfig = signingConfigs.getByName("release") } }
-}
-```
+The build reads those variables in `app/build.gradle.kts`; no file has to be edited. CI does the same, from
+repository secrets, so a tagged release is signed with the same key as the previous one.
 
 Never commit the keystore. Users can only update in place if every release is signed with the same key.
 
 ## CI
 
-`.github/workflows/build.yml` runs the unit tests, lint and `assembleDebug` on every push and pull request,
-and uploads the APK as a build artifact.
+`.github/workflows/build.yml` runs on every push and pull request: the JVM tests, lint and `assembleDebug`,
+uploads the APK and the test and lint reports, and cancels superseded runs on the same branch. A second job
+submits the dependency graph after a push to `main`, so Dependabot can flag vulnerable dependencies.
+
+`.github/workflows/release.yml` runs on a `v*` tag: tests, then `assembleRelease`, then a GitHub Release
+with the APK. The tag without the `v` becomes `versionName`; the run number becomes `versionCode`. Add
+these repository secrets so releases are updatable:
+
+| Secret | Value |
+|---|---|
+| `DROIDMCP_KEYSTORE_BASE64` | `base64 -w0 droidmcp.jks` |
+| `DROIDMCP_KEYSTORE_PASSWORD` | keystore password |
+| `DROIDMCP_KEY_ALIAS` | key alias, default `droidmcp` |
+| `DROIDMCP_KEY_PASSWORD` | key password |
+
+Without `DROIDMCP_KEYSTORE_BASE64` the workflow refuses to publish: a fresh runner would generate a
+debug key that no existing install accepts as an update. Local `assembleRelease` still falls back to the
+debug key, which is fine for a build you install with `adb install -r` once.

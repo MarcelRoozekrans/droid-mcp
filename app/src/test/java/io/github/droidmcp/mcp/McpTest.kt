@@ -29,6 +29,7 @@ class McpTest {
     ) { c -> ToolResult.text("echo: " + c.requireString("text")) }
 
     private val failing = ToolDef("fail", "Fail", "Always fails", Schema.obj()) { throw ToolError("nope") }
+    private val crashing = ToolDef("crash", "Crash", "Throws a non-tool exception", Schema.obj()) { throw IllegalStateException("boom") }
     private val denied = ToolDef("danger", "Danger", "Gated", Schema.obj(), sensitive = true) { ToolResult.text("ran") }
 
     private val gate = object : ToolGate {
@@ -37,7 +38,7 @@ class McpTest {
         override fun completed(tool: ToolDef, call: ToolCall, result: ToolResult, millis: Long) { log += tool.name }
     }
 
-    private val dispatcher = McpDispatcher("test", "1.0", "instr", { listOf(echo, failing, denied) }, gate)
+    private val dispatcher = McpDispatcher("test", "1.0", "instr", { listOf(echo, failing, crashing, denied) }, gate)
 
     private fun req(s: String) = runBlocking { dispatcher.handle(Json.parseToJsonElement(s)) }
 
@@ -58,7 +59,7 @@ class McpTest {
 
     @Test fun toolsListHasSchemasAndAnnotations() {
         val tools = req("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""")!!["result"]!!.jsonObject["tools"]!!.jsonArray
-        assertEquals(3, tools.size)
+        assertEquals(4, tools.size)
         val e = tools[0].jsonObject
         assertEquals("echo", e["name"]!!.jsonPrimitive.content)
         assertEquals("object", e["inputSchema"]!!.jsonObject["type"]!!.jsonPrimitive.content)
@@ -95,10 +96,46 @@ class McpTest {
         assertEquals(1, r.size)
     }
 
+    @Test fun anEmptyBatchIsInvalid() = runBlocking {
+        val r = dispatcher.handleBody(JsonArray(emptyList()))!!
+        assertEquals(McpDispatcher.INVALID_REQUEST, r.jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.int)
+    }
+
+    @Test fun aBatchOfOnlyNotificationsHasNoResponse() = runBlocking {
+        val body = Json.parseToJsonElement("""[{"jsonrpc":"2.0","method":"notifications/initialized"}]""")
+        assertNull(dispatcher.handleBody(body))
+    }
+
+    @Test fun initializeWithoutParamsFallsBackToTheNewestVersion() {
+        val r = req("""{"jsonrpc":"2.0","id":10,"method":"initialize"}""")!!
+        assertEquals(McpDispatcher.SUPPORTED_VERSIONS.first(), r["result"]!!.jsonObject["protocolVersion"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun resourcesAndPromptsAreEmptyRatherThanUnknown() {
+        listOf("resources/list", "resources/templates/list", "prompts/list").forEachIndexed { i, method ->
+            val r = req("""{"jsonrpc":"2.0","id":${20 + i},"method":"$method"}""")!!
+            assertTrue("$method: ${r}", r["result"] != null)
+            assertNull(r["error"])
+        }
+    }
+
+    @Test fun paramsThatAreNotAnObjectAreRejectedLikeMissingOnes() {
+        val r = req("""{"jsonrpc":"2.0","id":30,"method":"tools/call","params":[1,2]}""")!!
+        assertEquals(McpDispatcher.INVALID_PARAMS, r["error"]!!.jsonObject["code"]!!.jsonPrimitive.int)
+    }
+
+    @Test fun anUnexpectedExceptionBecomesAToolErrorResult() {
+        val r = req("""{"jsonrpc":"2.0","id":31,"method":"tools/call","params":{"name":"crash"}}""")!!["result"]!!.jsonObject
+        assertTrue(r["isError"]!!.jsonPrimitive.boolean)
+        assertTrue(r["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content.contains("boom"))
+    }
+
     // ---- HTTP transport -----------------------------------------------------------------------
 
     private lateinit var server: McpHttpServer
     private var port = 0
+    private var now = 0L
+    private val sessions = SessionStore(ttlMs = 1000, max = 64) { now }
 
     class Resp(val code: Int, val body: String, val headers: Map<String, List<String>>) {
         fun header(name: String) = headers.entries.firstOrNull { it.key.equals(name, true) }?.value?.firstOrNull()
@@ -120,7 +157,7 @@ class McpTest {
     @Before fun startServer() {
         System.setProperty("sun.net.http.allowRestrictedHeaders", "true") // lets the test send Origin
         port = ServerSocket(0).use { it.localPort }
-        server = McpHttpServer("127.0.0.1", port, { "secret-token" }, dispatcher)
+        server = McpHttpServer("127.0.0.1", port, { "secret-token" }, dispatcher, sessions)
         server.start()
     }
 
@@ -149,6 +186,21 @@ class McpTest {
 
         assertEquals(404, post("""{"jsonrpc":"2.0","id":3,"method":"ping"}""", headers = mapOf("Mcp-Session-Id" to "bogus")).code)
         assertEquals(400, post("not json").code)
+    }
+
+    @Test fun httpSessionExpiresAfterIdle() {
+        val init = post("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""")
+        val s = mapOf("Mcp-Session-Id" to init.header("Mcp-Session-Id")!!)
+        assertEquals(200, post("""{"jsonrpc":"2.0","id":2,"method":"ping"}""", headers = s).code)
+        now = 1001 // past the store's TTL, without any use in between
+        assertEquals(404, post("""{"jsonrpc":"2.0","id":3,"method":"ping"}""", headers = s).code)
+    }
+
+    @Test fun httpDeleteEndsTheSession() {
+        val init = post("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""")
+        val s = mapOf("Mcp-Session-Id" to init.header("Mcp-Session-Id")!!)
+        assertEquals(200, send("DELETE", null, "secret-token", s).code)
+        assertEquals(404, post("""{"jsonrpc":"2.0","id":2,"method":"ping"}""", headers = s).code)
     }
 
     @Test fun httpRejectsForeignOriginAndGet() {

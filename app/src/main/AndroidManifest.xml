@@ -72,6 +72,14 @@
 
         <receiver android:name=".server.ConfirmReceiver" android:exported="false" />
 
+        <!-- Used by scripts/install.sh via `adb shell content call`. The provider checks that the
+             caller uid is the adb shell; DUMP is the manifest-level guard. -->
+        <provider
+            android:name=".server.SetupProvider"
+            android:authorities="${applicationId}.setup"
+            android:exported="true"
+            android:permission="android.permission.DUMP" />
+
         <receiver android:name=".server.BootReceiver" android:exported="true">
             <intent-filter>
                 <action android:name="android.intent.action.BOOT_COMPLETED" />

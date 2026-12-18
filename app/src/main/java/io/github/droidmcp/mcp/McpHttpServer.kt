@@ -21,8 +21,6 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import java.net.URI
 import java.security.MessageDigest
-import java.util.UUID
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * MCP "Streamable HTTP" transport (spec 2025-03-26 and later), JSON-response mode:
@@ -36,14 +34,14 @@ class McpHttpServer(
     private val port: Int,
     private val token: () -> String,
     private val dispatcher: McpDispatcher,
+    private val sessions: SessionStore = SessionStore(),
     private val log: (String) -> Unit = {},
 ) {
     private var engine: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
-    private val sessions = ConcurrentHashMap.newKeySet<String>()
     private val json = Json { encodeDefaults = true }
 
     fun start() {
-        engine = embeddedServer(CIO, port = port, host = host) {
+        val server = embeddedServer(CIO, port = port, host = host) {
             routing {
                 get("/health") { call.respondText("ok") }
                 route("/mcp") {
@@ -62,7 +60,16 @@ class McpHttpServer(
                     }
                 }
             }
-        }.start(wait = false)
+        }
+        engine = server
+        try {
+            server.start(wait = false)
+        } catch (e: Exception) {
+            // A failed bind leaves Ktor's application and shutdown hook behind unless it is stopped.
+            engine = null
+            runCatching { server.stop(gracePeriodMillis = 0, timeoutMillis = 500) }
+            throw e
+        }
         log("MCP server listening on http://$host:$port/mcp")
     }
 
@@ -101,7 +108,7 @@ class McpHttpServer(
 
         val isInit = dispatcher.isInitialize(body)
         val presentedSession = call.request.headers[SESSION_HEADER]
-        if (!isInit && presentedSession != null && presentedSession !in sessions) {
+        if (!isInit && presentedSession != null && !sessions.touch(presentedSession)) {
             // Unknown/expired session (e.g. the app restarted): client must re-initialize.
             call.respondText("Session not found", status = HttpStatusCode.NotFound)
             return
@@ -109,9 +116,7 @@ class McpHttpServer(
 
         val response = dispatcher.handleBody(body)
         if (isInit && response != null) {
-            val id = UUID.randomUUID().toString()
-            sessions.add(id)
-            call.response.header(SESSION_HEADER, id)
+            call.response.header(SESSION_HEADER, sessions.create())
         }
         if (response == null) call.respond(HttpStatusCode.Accepted)
         else call.respondText(response.toString(), ContentType.Application.Json)

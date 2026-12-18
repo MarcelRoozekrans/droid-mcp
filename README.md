@@ -73,5 +73,7 @@ The full walkthrough is in [docs/getting-started.md](docs/getting-started.md).
 
 ## Status
 
-v0.1.0 is an early release. The MCP layer has unit tests. The on-device behaviour still needs testing
-across phone brands and Android versions. Issues and PRs are welcome.
+v0.1.0 is an early release. The MCP layer, argument handling, the confirmation policy, and the
+Android-side prefs, audit log and confirmations have JVM tests (Robolectric where Android objects are
+needed). The on-device behaviour still needs testing across phone brands and Android versions. Issues and
+PRs are welcome.
