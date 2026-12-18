@@ -31,6 +31,7 @@ class SessionStore(
     }
 
     /** True if [id] is a live session; refreshes its expiry. */
+    @Synchronized
     fun touch(id: String): Boolean {
         val now = clock()
         val last = seen[id] ?: return false
@@ -42,11 +43,13 @@ class SessionStore(
         return true
     }
 
+    @Synchronized
     fun remove(id: String) {
         seen.remove(id)
     }
 
     /** Ends every session, e.g. when the listener stops. */
+    @Synchronized
     fun clear() {
         seen.clear()
     }

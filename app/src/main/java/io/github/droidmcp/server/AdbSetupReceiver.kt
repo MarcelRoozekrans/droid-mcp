@@ -4,13 +4,17 @@ import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.os.Build
+import android.os.Process
 import io.github.droidmcp.App
 
 /**
  * Lets `scripts/install.sh` configure and start the server over adb.
  *
- * The receiver is exported but guarded by [android.permission.DUMP], which only the adb shell (and the
- * system) holds. Other apps cannot send this broadcast, and so cannot read the token through it.
+ * The receiver is exported but guarded by [android.permission.DUMP]. That permission is
+ * `signature|privileged|development`, so the adb shell holds it and so does any app a user explicitly
+ * grants it to; it is not shell-only. From Android 14 the sender uid is checked as well, so an app
+ * holding DUMP can't read the token. On older versions the DUMP guard is the only boundary.
  *
  * Extras (all optional): `bind` = LOCALHOST | TAILSCALE | ALL, `port` = int, `start` = boolean.
  * The ordered-broadcast result data is `token=<token> port=<port> bind=<mode>`.
@@ -18,30 +22,43 @@ import io.github.droidmcp.App
 class AdbSetupReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
         if (intent.action != ACTION) return
-        val prefs = App.instance.prefs
+        if (!isFromAdb()) return fail("this broadcast is only accepted from adb")
 
-        intent.getStringExtra("bind")?.let { name ->
-            val mode = BindMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
-            if (mode == null) return fail("unknown bind mode: $name")
-            prefs.bindMode = mode
+        // Validate everything before storing anything, so a rejected request leaves prefs untouched.
+        val mode = intent.getStringExtra("bind")?.let { name ->
+            BindMode.entries.firstOrNull { it.name.equals(name, ignoreCase = true) }
+                ?: return fail("unknown bind mode: $name")
         }
-        if (intent.hasExtra("port")) {
-            val port = intent.getIntExtra("port", -1)
-            if (port !in 1024..65535) return fail("port must be 1024-65535")
-            prefs.port = port
-        }
+        val port = if (intent.hasExtra("port")) {
+            intent.getIntExtra("port", -1).takeIf { it in 1024..65535 }
+                ?: return fail("port must be 1024-65535")
+        } else null
+
+        val prefs = App.instance.prefs
+        mode?.let { prefs.bindMode = it }
+        port?.let { prefs.port = it }
         if (intent.getBooleanExtra("start", false)) {
             prefs.serverEnabled = true
             McpService.restart(context)
         }
 
-        resultCode = Activity.RESULT_OK
-        resultData = "token=${prefs.token} port=${prefs.port} bind=${prefs.bindMode.name}"
+        if (isOrderedBroadcast) {
+            resultCode = Activity.RESULT_OK
+            resultData = "token=${prefs.token} port=${prefs.port} bind=${prefs.bindMode.name}"
+        }
+    }
+
+    /** Android 14+ reports the sender; older releases rely on the DUMP permission alone. */
+    private fun isFromAdb(): Boolean {
+        if (Build.VERSION.SDK_INT < 34) return true
+        return getSentFromUid() in setOf(Process.SHELL_UID, Process.ROOT_UID, Process.SYSTEM_UID)
     }
 
     private fun fail(message: String) {
-        resultCode = Activity.RESULT_CANCELED
-        resultData = "error=$message"
+        if (isOrderedBroadcast) {
+            resultCode = Activity.RESULT_CANCELED
+            resultData = "error=$message"
+        }
     }
 
     companion object {

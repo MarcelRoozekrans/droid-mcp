@@ -72,7 +72,8 @@
 
         <receiver android:name=".server.ConfirmReceiver" android:exported="false" />
 
-        <!-- Used by scripts/install.sh. DUMP is held by the adb shell only, so other apps can't call it. -->
+        <!-- Used by scripts/install.sh. DUMP is signature|privileged|development, so it is not shell-only;
+             the receiver also checks the sender uid on Android 14+. -->
         <receiver
             android:name=".server.AdbSetupReceiver"
             android:exported="true"

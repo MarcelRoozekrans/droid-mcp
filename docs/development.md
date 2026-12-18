@@ -141,5 +141,6 @@ these repository secrets so releases are updatable:
 | `DROIDMCP_KEY_ALIAS` | key alias, default `droidmcp` |
 | `DROIDMCP_KEY_PASSWORD` | key password |
 
-Without `DROIDMCP_KEYSTORE_BASE64` the release is signed with the debug key, which cannot update an
-install signed with a release key. The workflow logs a warning when that happens.
+Without `DROIDMCP_KEYSTORE_BASE64` the workflow refuses to publish: a fresh runner would generate a
+debug key that no existing install accepts as an update. Local `assembleRelease` still falls back to the
+debug key, which is fine for a build you install with `adb install -r` once.

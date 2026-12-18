@@ -73,7 +73,10 @@ sh_() { adb shell "$@" | tr -d '\r'; }   # adb shell on Windows ends lines with 
 # ---- find device ------------------------------------------------------------------------------
 step "Looking for a phone"
 if [ -z "$SERIAL" ]; then
-  mapfile -t DEVICES < <("$ADB_BIN" devices | tr -d '\r' | awk 'NR>1 && $2=="device"{print $1}')
+  DEVICES=()
+  while IFS= read -r line; do
+    DEVICES+=("$line")
+  done < <("$ADB_BIN" devices | tr -d '\r' | awk 'NR>1 && $2=="device"{print $1}')
   case "${#DEVICES[@]}" in
     0) "$ADB_BIN" devices | tr -d '\r' | awk 'NR>1 && $2=="unauthorized"{f=1} END{exit !f}' \
          && die "phone is unauthorized: accept the USB debugging prompt on the phone and retry"

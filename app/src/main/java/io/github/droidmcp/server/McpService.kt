@@ -77,8 +77,10 @@ class McpService : Service() {
     private suspend fun applyConfig(explicit: Boolean) = configLock.withLock {
         if (destroyed) return@withLock
         val prefs = App.instance.prefs
-        val host = Net.bindHost(prefs.bindMode)
-        if (server != null && host == boundHost && prefs.port == boundPort) {
+        val mode = prefs.bindMode
+        val port = prefs.port
+        val host = Net.bindHost(mode)
+        if (server != null && host == boundHost && port == boundPort) {
             syncLocks(prefs.keepAwake)
             if (_state.value.running) goForeground(_state.value.message)
             return@withLock
@@ -94,13 +96,13 @@ class McpService : Service() {
         }
         try {
             val app = App.instance
-            val s = McpHttpServer(host, prefs.port, { prefs.token }, app.dispatcher) { app.audit.add(it) }
+            val s = McpHttpServer(host, port, { prefs.token }, app.dispatcher) { app.audit.add(it) }
             s.start()
             server = s
             boundHost = host
-            boundPort = prefs.port
+            boundPort = port
             syncLocks(prefs.keepAwake)
-            val url = "http://${if (host == "0.0.0.0") Net.clientHost(prefs.bindMode) else host}:${prefs.port}/mcp"
+            val url = "http://${if (host == "0.0.0.0") Net.clientHost(mode) else host}:$port/mcp"
             _state.value = State(true, "Listening on $url")
             goForeground("Listening on $url")
         } catch (e: Exception) {

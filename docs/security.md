@@ -26,7 +26,7 @@ over the network to an AI model. This page covers what protects you and what doe
 - A 256-bit random token is generated on first start and compared in constant time.
 - *New token* immediately invalidates every client.
 - Unauthenticated attempts are written to the audit log.
-- `scripts/install.sh` reads the token through an adb setup receiver. The receiver requires `android.permission.DUMP`, which only the adb shell holds, so other apps cannot call it. Anyone with authorised adb access to the phone can already read app data on debug builds, so this adds no new exposure.
+- `scripts/install.sh` reads the token through an adb setup receiver. The receiver requires `android.permission.DUMP`, and on Android 14+ it also checks that the sender is the adb shell or the system. DUMP is a `signature|privileged|development` permission: the shell holds it, and so does any app you explicitly grant it to, so on Android 11–13 that permission is the boundary. Anyone with authorised adb access to the phone can already read app data on debug builds, so this adds no new exposure.
 
 ### Browser attacks
 Requests whose `Origin` header isn't localhost are rejected with 403. That blocks DNS rebinding and
