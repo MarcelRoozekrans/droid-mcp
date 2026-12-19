@@ -31,7 +31,7 @@ claude › Anna's last message (12:41) was "Tot straks!"
 
 ## Tools
 
-`get_screen` · `screenshot` · `tap` · `long_press` · `type_text` · `scroll` · `swipe` · `press_key` ·
+`get_screen` · `screenshot` · `screen_state` · `tap` · `tap_many` · `long_press` · `type_text` · `scroll` · `swipe` · `press_key` ·
 `list_apps` · `launch_app` · `open_url` · `wait_for` · `read_notifications` · `dismiss_notification` ·
 `device_info` · `shell` (Shizuku, opt-in)
 

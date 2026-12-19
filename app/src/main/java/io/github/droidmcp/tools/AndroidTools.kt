@@ -44,6 +44,7 @@ import kotlin.math.roundToInt
 class AndroidTools(private val app: App) {
     private val guard = Guard(app)
     private val pm get() = app.packageManager
+    @Volatile private var lastScreenHash: String? = null
 
     private fun appLabel(pkg: String?): String? = pkg?.let {
         runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
@@ -135,6 +136,38 @@ class AndroidTools(private val app: App) {
             val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
             if (snap != null) content += ToolResult.Text(snap.text)
             ToolResult(content)
+        },
+
+        ToolDef(
+            name = "screen_state",
+            title = "Screen state as text",
+            description = "Compact text summary of the screen without returning an image: yellowBar fraction " +
+                "and on/off flag for the bottom order bar of the base HUD, redDots (small saturated-red blob " +
+                "candidates) with device x,y and 12x24 grid cell, a frame hash and changed=true when the frame " +
+                "differs from the previous screen_state call. Use it to poll cheaply between taps or after " +
+                "tap_many instead of sending screenshots to the model. Note that redDots also catches small " +
+                "red game art, so confirm with a screenshot before acting on a dot.",
+            inputSchema = Schema.obj(
+                "step" to Schema.int("Red-blob scan step in pixels (default 4, range 2-12)"),
+                "min_red" to Schema.int("Minimum red samples for a blob (default 4, range 1-50)"),
+            ),
+            readOnly = true,
+        ) { c ->
+            val svc = PilotService.require()
+            val bmp = svc.screenshot()
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            val step = c.int("step") ?: 4
+            val minRed = c.int("min_red") ?: 4
+            val prev = lastScreenHash
+            val result = withContext(Dispatchers.Default) {
+                bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                bmp.recycle()
+                ScreenSense.analyze(pixels, w, h, step, minRed, prev)
+            }
+            lastScreenHash = result.hash
+            ToolResult.text(result.json)
         },
 
         ToolDef(

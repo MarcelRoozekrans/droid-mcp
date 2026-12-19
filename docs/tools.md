@@ -59,6 +59,20 @@ Captures the screen as a JPEG. Read-only.
 
 Apps that set `FLAG_SECURE` return an error instead of an image. Use `get_screen` for those.
 
+### `screen_state`
+Compact text state of the screen. Read-only, no image returned. Poll it between taps or after `tap_many`
+instead of sending screenshots: each screenshot stays in the model's context and slows every later turn.
+
+| Argument | Type | Default | |
+|---|---|---|---|
+| `step` | int | 4 | Red-blob scan step in pixels, 2–12. |
+| `min_red` | int | 4 | Minimum red samples for a blob, 1–50. |
+
+Returns one JSON line: `yellowBar` (fraction) and `yellowBarOn` for the bottom order bar of the base
+HUD, `redDots` (small saturated-red blobs with device `x`, `y` and 12x24 grid `cell`), `hash`, and
+`changed` (true when the frame differs from the previous `screen_state` call). `redDots` also catches
+small red game art, so confirm with a screenshot before acting on a dot.
+
 ## Input
 
 All input tools wait until the screen settles (no accessibility events for 300 ms, at most 2.5 s) before
@@ -71,6 +85,18 @@ they return.
 | `x`, `y` | int | Used when there's no `ref`. Performs a tap gesture. |
 
 Asks for confirmation when the target's label matches the sensitive pattern (see [security.md](security.md)).
+
+### `tap_many`
+| Argument | Type | Default | |
+|---|---|---|---|
+| `points` | string | required | Screen points as `x,y` pairs separated by `;` or newlines, at most 100. |
+| `interval_ms` | int | 150 | Pause between taps, 0–2000. |
+| `wait_ms` | int | 0 | Extra pause after the last tap before the screen settle check, 0–5000. |
+
+Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
+twice, `interval_ms` around 110) or a planned sequence. No ref or sensitive-label check applies, so pass
+coordinates from the screen model or a verified map. Bounds are checked per point; a cancelled gesture
+returns an error naming the point.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.
