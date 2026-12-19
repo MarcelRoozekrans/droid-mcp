@@ -29,7 +29,7 @@ jobs:
       - name: Install SDK platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v6
 
       # Robolectric downloads its Android framework jars on first use; keep them between runs.
       - uses: actions/cache@v6
@@ -83,4 +83,4 @@ jobs:
       - name: Install SDK platform and build tools
         run: sdkmanager "platforms;android-35" "build-tools;35.0.0"
 
-      - uses: gradle/actions/dependency-submission@v4
+      - uses: gradle/actions/dependency-submission@v6
