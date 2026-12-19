@@ -152,8 +152,8 @@ debug key, which is fine for a build you install with `adb install -r` once.
 
 ## Ruleset on main
 
-GitHub keeps the protection for `main` in a repository ruleset named **Protect main** (Settings › Rules ›
-Rulesets); it is not a file in this repository. It enforces:
+GitHub keeps the protection for `main` in a repository ruleset named **Main** (Settings › Rules › Rulesets);
+it is not a file in this repository. It is the same shape as in the other repositories and enforces:
 
 - `main` cannot be deleted or force-pushed;
 - changes land through a pull request, with every review thread resolved. Approving reviews are not
@@ -162,5 +162,7 @@ Rulesets); it is not a file in this repository. It enforces:
   and is not a required check;
 - merge commits, squashing and rebasing are all allowed.
 
-No bypass actors are configured. The repository admin can still edit or disable the ruleset in the
-repository settings.
+Bypass actors are the repository admin role and the Renovate app (integration 2740), matching the shared
+Renovate preset. Renovate auto-merges its non-major dependency PRs once checks are green and still waits
+for them; majors stay manual. The repository admin can edit or disable the ruleset in the repository
+settings.
