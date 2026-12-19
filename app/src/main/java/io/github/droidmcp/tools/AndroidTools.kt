@@ -201,8 +201,10 @@ class AndroidTools(private val app: App) {
             description = "Tap several screen points in one call, without per-tap round trips. Use it for " +
                 "repeated taps (e.g. 25 taps on one point), double taps (repeat the point twice) or a sequence " +
                 "of taps planned from one screenshot. Points are x,y pairs separated by ';' or newlines, " +
-                "at most 100. Each tap is a short gesture at that point, spaced by interval_ms; wait_ms adds a " +
-                "pause after the last tap. Returns once the screen has settled.",
+                "at most 100; every point is bounds-checked before the first tap. Like tap, each point asks " +
+                "the owner for confirmation when the element at that position has a sensitive label. " +
+                "Each tap is a short gesture, spaced by interval_ms; wait_ms adds a pause after the last tap. " +
+                "Returns once the screen has settled.",
             inputSchema = Schema.obj(
                 "points" to Schema.str("Points as x,y pairs separated by ';' or newlines, e.g. \"380,2428;380,2428\""),
                 "interval_ms" to Schema.int("Pause between taps (default 150, range 0-2000)"),
@@ -212,13 +214,23 @@ class AndroidTools(private val app: App) {
         ) { c ->
             val svc = PilotService.require()
             val points = parsePoints(c.requireString("points"))
+            val size = svc.screenSize()
+            validatePoints(points, size.x, size.y)
             val interval = (c.int("interval_ms") ?: 150).toLong().coerceIn(0, 2000)
             val waitMs = (c.int("wait_ms") ?: 0).toLong().coerceIn(0, 5000)
             val start = SystemClock.uptimeMillis()
+            var applied = 0
             for ((i, p) in points.withIndex()) {
-                if (!Actions.tapAt(svc, p.first, p.second)) {
-                    throw ToolError("Tap gesture was cancelled at point ${p.first},${p.second}")
+                // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
+                Screen.nodeAt(svc, p.first, p.second)?.let { node ->
+                    guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
                 }
+                if (!Actions.tapAt(svc, p.first, p.second)) {
+                    throw ToolError(
+                        "Tap gesture was cancelled at point ${p.first},${p.second} after $applied of ${points.size} taps",
+                    )
+                }
+                applied++
                 if (i < points.lastIndex && interval > 0) delay(interval)
             }
             if (waitMs > 0) delay(waitMs)

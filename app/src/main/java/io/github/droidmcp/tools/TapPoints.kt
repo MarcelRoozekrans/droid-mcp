@@ -24,3 +24,12 @@ internal fun parsePoints(spec: String): List<Pair<Int, Int>> {
     if (points.size > MAX_TAP_POINTS) throw ToolError("Too many points (${points.size}); the maximum is $MAX_TAP_POINTS")
     return points
 }
+
+/** Rejects any point outside a screen of [width] x [height], before the first tap is dispatched. */
+internal fun validatePoints(points: List<Pair<Int, Int>>, width: Int, height: Int) {
+    points.forEach { (x, y) ->
+        if (x < 0 || y < 0 || x >= width || y >= height) {
+            throw ToolError("Point $x,$y is outside the ${width}x${height} screen")
+        }
+    }
+}

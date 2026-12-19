@@ -36,4 +36,12 @@ class TapPointsTest {
         assertTrue(e.message!!.contains(MAX_TAP_POINTS.toString()))
         assertEquals(MAX_TAP_POINTS, parsePoints((1..MAX_TAP_POINTS).joinToString(";") { "1,2" }).size)
     }
+
+    @Test fun validateRejectsAnyPointOutsideTheScreenBeforeTapping() {
+        validatePoints(listOf(0 to 0, 1219 to 2711), 1220, 2712)
+        val neg = assertThrows(ToolError::class.java) { validatePoints(listOf(10 to 10, -1 to 5), 1220, 2712) }
+        assertTrue(neg.message!!.contains("-1,5"))
+        assertThrows(ToolError::class.java) { validatePoints(listOf(1220 to 0), 1220, 2712) }
+        assertThrows(ToolError::class.java) { validatePoints(listOf(0 to 2712), 1220, 2712) }
+    }
 }

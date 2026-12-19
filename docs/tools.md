@@ -94,9 +94,9 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 | `wait_ms` | int | 0 | Extra pause after the last tap before the screen settle check, 0–5000. |
 
 Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
-twice, `interval_ms` around 110) or a planned sequence. No ref or sensitive-label check applies, so pass
-coordinates from the screen model or a verified map. Bounds are checked per point; a cancelled gesture
-returns an error naming the point.
+twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
+Like `tap`, each point asks the owner for confirmation when the element at that position has a sensitive
+label. A cancelled gesture names the point and how many taps were already applied.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.
