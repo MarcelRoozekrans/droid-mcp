@@ -2,7 +2,8 @@
 
 ## Build
 
-Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 35). Gradle comes with the wrapper.
+Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 36.0.0). Gradle comes with the wrapper. CI runs
+the build on JDK 25.
 
 ```bash
 echo "sdk.dir=$ANDROID_HOME" > local.properties   # or open the project in Android Studio
@@ -14,12 +15,16 @@ echo "sdk.dir=$ANDROID_HOME" > local.properties   # or open the project in Andro
 
 | Stack | Version |
 |---|---|
-| AGP / Gradle | 8.10.1 / 8.14.3 |
-| Kotlin | 2.1.21 |
-| Ktor (server, CIO) | 3.1.3 |
-| kotlinx.serialization / coroutines | 1.8.1 / 1.10.2 |
+| AGP / Gradle | 9.5.3 / 9.9.4 |
+| Kotlin | 2.5.0 via AGP built-in Kotlin (KGP pinned in the root `buildscript`) |
+| Ktor (server, CIO) | 3.6.3 |
+| kotlinx.serialization / coroutines | 1.13.0 / 1.11.0 |
 | Shizuku API | 13.1.5 |
 | minSdk / targetSdk | 30 / 35 |
+
+AGP 9 compiles Kotlin itself, so the app module does not apply `org.jetbrains.kotlin.android`. AGP 9.5 bundles
+KGP 2.2.10, which cannot read the Kotlin 2.4/2.5 metadata of the kotlinx libraries; the root buildscript pins
+KGP 2.5.0. The Kotlin `jvmTarget` defaults to `compileOptions.targetCompatibility` (17).
 
 ## Project layout
 

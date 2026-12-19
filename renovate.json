@@ -2,5 +2,20 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>MarcelRoozekrans/renovate-config"
+  ],
+  "packageRules": [
+    {
+      "description": "AGP, Gradle, Kotlin and Java majors cannot pass separately; land them in one PR",
+      "matchPackageNames": [
+        "com.android.application:com.android.application.gradle.plugin",
+        "org.jetbrains.kotlin.android:org.jetbrains.kotlin.android.gradle.plugin",
+        "com.android.tools.build:gradle",
+        "org.jetbrains.kotlin:kotlin-gradle-plugin",
+        "gradle",
+        "java-jdk"
+      ],
+      "matchUpdateTypes": ["major"],
+      "groupName": "toolchain majors"
+    }
   ]
 }
