@@ -67,11 +67,14 @@ instead of sending screenshots: each screenshot stays in the model's context and
 |---|---|---|---|
 | `step` | int | 4 | Red-blob scan step in pixels, 2–12. |
 | `min_red` | int | 4 | Minimum red samples for a blob, 1–50. |
+| `since_hash` | string | none | The `hash` from your previous `screen_state` reply. When given, `changed` is `true` if the current frame hash differs. |
 
 Returns one JSON line: `yellowBar` (fraction) and `yellowBarOn` for the bottom order bar of the base
 HUD, `redDots` (small saturated-red blobs with device `x`, `y` and 12x24 grid `cell`), `hash`, and
-`changed` (true when the frame differs from the previous `screen_state` call). `redDots` also catches
-small red game art, so confirm with a screenshot before acting on a dot.
+`changed` (`true`/`false` when `since_hash` is passed, `null` without it). `changed` compares an 8x8
+dHash and is approximate: a tiny change such as a 20x20 red dot between hash samples can leave
+`changed=false` even when `redDots` changes, so confirm with `redDots` or a screenshot. `redDots` also
+catches small red game art, so confirm with a screenshot before acting on a dot.
 
 ## Input
 
@@ -96,7 +99,8 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
 twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
 Like `tap`, each point asks the owner for confirmation when the element at that position has a sensitive
-label. A cancelled gesture names the point and how many taps were already applied.
+label. A cancelled gesture or a denied confirmation names the point and how many taps were already
+applied, and the denial keeps its no-retry instruction.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.

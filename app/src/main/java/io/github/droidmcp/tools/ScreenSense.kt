@@ -42,7 +42,9 @@ object ScreenSense {
         sb.append(",\"yellowBar\":").append(String.format(Locale.US, "%.2f", yellow))
         sb.append(",\"yellowBarOn\":").append(yellow >= 0.30)
         sb.append(",\"hash\":\"").append(hash).append('"')
-        sb.append(",\"changed\":").append(prevHash != null && prevHash != hash)
+        // Without a caller-supplied baseline there is nothing to compare against. Tracking a baseline
+        // on the shared tool instance would let one caller advance another caller's baseline.
+        sb.append(",\"changed\":").append(if (prevHash == null) "null" else (prevHash != hash).toString())
         sb.append(",\"redDots\":[")
         blobs.forEachIndexed { i, bl ->
             if (i > 0) sb.append(',')
@@ -78,8 +80,9 @@ object ScreenSense {
     }
 
     private fun redBlobs(px: IntArray, w: Int, h: Int, s: Int, minSamples: Int): List<Blob> {
-        val cols = max(1, w / s)
-        val rows = max(1, h / s)
+        // Ceil division so a frame edge strip not aligned to the step is still sampled.
+        val cols = max(1, (w + s - 1) / s)
+        val rows = max(1, (h + s - 1) / s)
         val mask = BooleanArray(cols * rows)
         for (gy in 0 until rows) {
             val y = min(h - 1, gy * s + s / 2)
@@ -133,8 +136,9 @@ object ScreenSense {
             val bw = (maxX - minX + 1) * s
             val bh = (maxY - minY + 1) * s
             if (n < minSamples || bw > maxW || bh > maxH) continue
-            val x = ((sx.toDouble() / n) * s + s / 2.0).roundToInt()
-            val y = ((sy.toDouble() / n) * s + s / 2.0).roundToInt()
+            // Clamp to the frame: with ceil division the last cell's center can reach w or h.
+            val x = min(w - 1, ((sx.toDouble() / n) * s + s / 2.0).roundToInt())
+            val y = min(h - 1, ((sy.toDouble() / n) * s + s / 2.0).roundToInt())
             val col = min(11, max(0, x * 12 / w))
             val row = min(24, max(1, y * 24 / h + 1))
             out += Blob(x, y, "${('A' + col)}$row", n, bw, bh)

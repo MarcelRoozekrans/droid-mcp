@@ -25,6 +25,13 @@ internal fun parsePoints(spec: String): List<Pair<Int, Int>> {
     return points
 }
 
+/**
+ * Error message when the owner denies one tap in a batch. Keeps the denial and its no-retry
+ * instruction, and reports the point that was refused plus how many earlier taps were applied.
+ */
+internal fun tapDeniedMessage(denial: String, x: Int, y: Int, applied: Int, total: Int): String =
+    "$denial (Refused point $x,$y; $applied of $total taps were already applied and stay applied.)"
+
 /** Rejects any point outside a screen of [width] x [height], before the first tap is dispatched. */
 internal fun validatePoints(points: List<Pair<Int, Int>>, width: Int, height: Int) {
     points.forEach { (x, y) ->

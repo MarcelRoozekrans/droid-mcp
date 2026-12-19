@@ -23,7 +23,7 @@ class ScreenSenseTest {
         assertTrue(r.json.contains("\"yellowBarOn\":false"))
         assertTrue(r.json.contains("\"yellowBar\":0.00"))
         assertTrue(r.json.contains("\"redDots\":[]"))
-        assertTrue(r.json.contains("\"changed\":false"))
+        assertTrue(r.json.contains("\"changed\":null"))
         assertEquals(16, r.hash.length)
     }
 
@@ -62,5 +62,28 @@ class ScreenSenseTest {
         fill(px, 400, 1000, 800, 1500, yellow(0)) // a bright block produces real edge gradients
         val moved = ScreenSense.analyze(px, w, h, prevHash = first.hash)
         assertTrue(moved.json.contains("\"changed\":true"))
+    }
+
+    @Test fun aTinyRedDotCanFallBetweenHashSamplesSoChangedIsApproximate() {
+        val px = dark()
+        val before = ScreenSense.analyze(px, w, h)
+        fill(px, 100, 200, 120, 220, red()) // 20x20 dot, same as the blob test above
+        val after = ScreenSense.analyze(px, w, h, prevHash = before.hash)
+        // redDots sees the blob, but the dot misses every dHash sample point, so the hash is unchanged.
+        assertTrue(after.json, after.json.contains("\"cell\":\"B2\""))
+        assertTrue(after.json, after.json.contains("\"changed\":false"))
+        assertEquals(before.hash, after.hash)
+    }
+
+    @Test fun theLastPartialSamplingCellIsSweptAndItsBlobCenterStaysInsideTheFrame() {
+        // 98 is not a multiple of step 6: floor division would leave the last 2 columns unsampled.
+        val w2 = 98
+        val h2 = 98
+        val px = IntArray(w2 * h2) { 0xFF202020.toInt() }
+        for (y in 0 until 12) px[y * w2 + 97] = red() // red strip in the rightmost column
+        val r = ScreenSense.analyze(px, w2, h2, step = 6, minSamples = 2)
+        // Two vertical samples at the clamped last column (97, 3) and (97, 9); the unclamped formula
+        // would report x = 99, outside the 98px frame.
+        assertTrue(r.json, r.json.contains("{\"x\":97,\"y\":6,\"cell\":\"L2\",\"n\":2,\"w\":6,\"h\":12}"))
     }
 }

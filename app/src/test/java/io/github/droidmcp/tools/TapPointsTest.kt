@@ -37,6 +37,14 @@ class TapPointsTest {
         assertEquals(MAX_TAP_POINTS, parsePoints((1..MAX_TAP_POINTS).joinToString(";") { "1,2" }).size)
     }
 
+    @Test fun deniedTapMessageKeepsTheDenialAndTheCompletedProgress() {
+        val denial = "The phone's owner denied this action on the device. Do not retry it unless they ask you to."
+        val msg = tapDeniedMessage(denial, 500, 600, 2, 5)
+        assertTrue(msg.startsWith(denial))
+        assertTrue(msg.contains("500,600"))
+        assertTrue(msg.contains("2 of 5"))
+    }
+
     @Test fun validateRejectsAnyPointOutsideTheScreenBeforeTapping() {
         validatePoints(listOf(0 to 0, 1219 to 2711), 1220, 2712)
         val neg = assertThrows(ToolError::class.java) { validatePoints(listOf(10 to 10, -1 to 5), 1220, 2712) }

@@ -25,6 +25,7 @@ import io.github.droidmcp.mcp.Schema
 import io.github.droidmcp.mcp.ToolDef
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.mcp.ToolResult
+import io.github.droidmcp.server.AndroidGate
 import io.github.droidmcp.server.Guard
 import io.github.droidmcp.server.Net
 import io.github.droidmcp.shizuku.ShizukuShell
@@ -44,7 +45,6 @@ import kotlin.math.roundToInt
 class AndroidTools(private val app: App) {
     private val guard = Guard(app)
     private val pm get() = app.packageManager
-    @Volatile private var lastScreenHash: String? = null
 
     private fun appLabel(pkg: String?): String? = pkg?.let {
         runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
@@ -143,13 +143,16 @@ class AndroidTools(private val app: App) {
             title = "Screen state as text",
             description = "Compact text summary of the screen without returning an image: yellowBar fraction " +
                 "and on/off flag for the bottom order bar of the base HUD, redDots (small saturated-red blob " +
-                "candidates) with device x,y and 12x24 grid cell, a frame hash and changed=true when the frame " +
-                "differs from the previous screen_state call. Use it to poll cheaply between taps or after " +
-                "tap_many instead of sending screenshots to the model. Note that redDots also catches small " +
-                "red game art, so confirm with a screenshot before acting on a dot.",
+                "candidates) with device x,y and 12x24 grid cell, and a frame hash. Pass the previous reply's " +
+                "hash as since_hash to get changed=true/false from an approximate 8x8 dHash comparison; " +
+                "changed is null without since_hash, and a tiny change such as a 20x20 red dot between hash " +
+                "samples can leave changed=false even when redDots changes. Use it to poll cheaply between " +
+                "taps or after tap_many instead of sending screenshots to the model. Note that redDots also " +
+                "catches small red game art, so confirm with a screenshot before acting on a dot.",
             inputSchema = Schema.obj(
                 "step" to Schema.int("Red-blob scan step in pixels (default 4, range 2-12)"),
                 "min_red" to Schema.int("Minimum red samples for a blob (default 4, range 1-50)"),
+                "since_hash" to Schema.str("The hash from your previous screen_state call; changed is true when the frame hash differs. Omit on the first call."),
             ),
             readOnly = true,
         ) { c ->
@@ -160,13 +163,12 @@ class AndroidTools(private val app: App) {
             val pixels = IntArray(w * h)
             val step = c.int("step") ?: 4
             val minRed = c.int("min_red") ?: 4
-            val prev = lastScreenHash
+            val prev = c.string("since_hash")
             val result = withContext(Dispatchers.Default) {
                 bmp.getPixels(pixels, 0, w, 0, 0, w, h)
                 bmp.recycle()
                 ScreenSense.analyze(pixels, w, h, step, minRed, prev)
             }
-            lastScreenHash = result.hash
             ToolResult.text(result.json)
         },
 
@@ -223,7 +225,11 @@ class AndroidTools(private val app: App) {
             for ((i, p) in points.withIndex()) {
                 // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
                 Screen.nodeAt(svc, p.first, p.second)?.let { node ->
-                    guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                    try {
+                        guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                    } catch (e: ToolError) {
+                        throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
+                    }
                 }
                 if (!Actions.tapAt(svc, p.first, p.second)) {
                     throw ToolError(
