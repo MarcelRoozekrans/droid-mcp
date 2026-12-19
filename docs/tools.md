@@ -59,6 +59,23 @@ Captures the screen as a JPEG. Read-only.
 
 Apps that set `FLAG_SECURE` return an error instead of an image. Use `get_screen` for those.
 
+### `screen_state`
+Compact text state of the screen. Read-only, no image returned. Poll it between taps or after `tap_many`
+instead of sending screenshots: each screenshot stays in the model's context and slows every later turn.
+
+| Argument | Type | Default | |
+|---|---|---|---|
+| `step` | int | 4 | Red-blob scan step in pixels, 2–12. |
+| `min_red` | int | 4 | Minimum red samples for a blob, 1–50. |
+| `since_hash` | string | none | The `hash` from your previous `screen_state` reply. When given, `changed` is `true` if the current frame hash differs. |
+
+Returns one JSON line: `yellowBar` (fraction) and `yellowBarOn` for the bottom order bar of the base
+HUD, `redDots` (small saturated-red blobs with device `x`, `y` and 12x24 grid `cell`), `hash`, and
+`changed` (`true`/`false` when `since_hash` is passed, `null` without it). `changed` compares an 8x8
+dHash and is approximate: a tiny change such as a 20x20 red dot between hash samples can leave
+`changed=false` even when `redDots` changes, so confirm with `redDots` or a screenshot. `redDots` also
+catches small red game art, so confirm with a screenshot before acting on a dot.
+
 ## Input
 
 All input tools wait until the screen settles (no accessibility events for 300 ms, at most 2.5 s) before
@@ -71,6 +88,19 @@ they return.
 | `x`, `y` | int | Used when there's no `ref`. Performs a tap gesture. |
 
 Asks for confirmation when the target's label matches the sensitive pattern (see [security.md](security.md)).
+
+### `tap_many`
+| Argument | Type | Default | |
+|---|---|---|---|
+| `points` | string | required | Screen points as `x,y` pairs separated by `;` or newlines, at most 100. |
+| `interval_ms` | int | 150 | Pause between taps, 0–2000. |
+| `wait_ms` | int | 0 | Extra pause after the last tap before the screen settle check, 0–5000. |
+
+Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
+twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
+Like `tap`, each point asks the owner for confirmation when the element at that position has a sensitive
+label. A cancelled gesture or a denied confirmation names the point and how many taps were already
+applied, and the denial keeps its no-retry instruction.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.

@@ -25,10 +25,12 @@ import io.github.droidmcp.mcp.Schema
 import io.github.droidmcp.mcp.ToolDef
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.mcp.ToolResult
+import io.github.droidmcp.server.AndroidGate
 import io.github.droidmcp.server.Guard
 import io.github.droidmcp.server.Net
 import io.github.droidmcp.shizuku.ShizukuShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -137,6 +139,40 @@ class AndroidTools(private val app: App) {
         },
 
         ToolDef(
+            name = "screen_state",
+            title = "Screen state as text",
+            description = "Compact text summary of the screen without returning an image: yellowBar fraction " +
+                "and on/off flag for the bottom order bar of the base HUD, redDots (small saturated-red blob " +
+                "candidates) with device x,y and 12x24 grid cell, and a frame hash. Pass the previous reply's " +
+                "hash as since_hash to get changed=true/false from an approximate 8x8 dHash comparison; " +
+                "changed is null without since_hash, and a tiny change such as a 20x20 red dot between hash " +
+                "samples can leave changed=false even when redDots changes. Use it to poll cheaply between " +
+                "taps or after tap_many instead of sending screenshots to the model. Note that redDots also " +
+                "catches small red game art, so confirm with a screenshot before acting on a dot.",
+            inputSchema = Schema.obj(
+                "step" to Schema.int("Red-blob scan step in pixels (default 4, range 2-12)"),
+                "min_red" to Schema.int("Minimum red samples for a blob (default 4, range 1-50)"),
+                "since_hash" to Schema.str("The hash from your previous screen_state call; changed is true when the frame hash differs. Omit on the first call."),
+            ),
+            readOnly = true,
+        ) { c ->
+            val svc = PilotService.require()
+            val bmp = svc.screenshot()
+            val w = bmp.width
+            val h = bmp.height
+            val pixels = IntArray(w * h)
+            val step = c.int("step") ?: 4
+            val minRed = c.int("min_red") ?: 4
+            val prev = c.string("since_hash")
+            val result = withContext(Dispatchers.Default) {
+                bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+                bmp.recycle()
+                ScreenSense.analyze(pixels, w, h, step, minRed, prev)
+            }
+            ToolResult.text(result.json)
+        },
+
+        ToolDef(
             name = "tap",
             title = "Tap",
             description = "Tap an element by ref (preferred) or a screen point (x, y in screen pixels).",
@@ -159,6 +195,52 @@ class AndroidTools(private val app: App) {
                 if (!Actions.tapAt(svc, x, y)) throw ToolError("Tap gesture was cancelled")
                 settled(svc, "Tapped at $x,$y")
             }
+        },
+
+        ToolDef(
+            name = "tap_many",
+            title = "Tap many points",
+            description = "Tap several screen points in one call, without per-tap round trips. Use it for " +
+                "repeated taps (e.g. 25 taps on one point), double taps (repeat the point twice) or a sequence " +
+                "of taps planned from one screenshot. Points are x,y pairs separated by ';' or newlines, " +
+                "at most 100; every point is bounds-checked before the first tap. Like tap, each point asks " +
+                "the owner for confirmation when the element at that position has a sensitive label. " +
+                "Each tap is a short gesture, spaced by interval_ms; wait_ms adds a pause after the last tap. " +
+                "Returns once the screen has settled.",
+            inputSchema = Schema.obj(
+                "points" to Schema.str("Points as x,y pairs separated by ';' or newlines, e.g. \"380,2428;380,2428\""),
+                "interval_ms" to Schema.int("Pause between taps (default 150, range 0-2000)"),
+                "wait_ms" to Schema.int("Extra pause after the last tap, before settling (default 0, range 0-5000)"),
+                required = listOf("points"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val points = parsePoints(c.requireString("points"))
+            val size = svc.screenSize()
+            validatePoints(points, size.x, size.y)
+            val interval = (c.int("interval_ms") ?: 150).toLong().coerceIn(0, 2000)
+            val waitMs = (c.int("wait_ms") ?: 0).toLong().coerceIn(0, 5000)
+            val start = SystemClock.uptimeMillis()
+            var applied = 0
+            for ((i, p) in points.withIndex()) {
+                // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
+                Screen.nodeAt(svc, p.first, p.second)?.let { node ->
+                    try {
+                        guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                    } catch (e: ToolError) {
+                        throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
+                    }
+                }
+                if (!Actions.tapAt(svc, p.first, p.second)) {
+                    throw ToolError(
+                        "Tap gesture was cancelled at point ${p.first},${p.second} after $applied of ${points.size} taps",
+                    )
+                }
+                applied++
+                if (i < points.lastIndex && interval > 0) delay(interval)
+            }
+            if (waitMs > 0) delay(waitMs)
+            settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
         },
 
         ToolDef(
