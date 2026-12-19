@@ -144,3 +144,18 @@ these repository secrets so releases are updatable:
 Without `DROIDMCP_KEYSTORE_BASE64` the workflow refuses to publish: a fresh runner would generate a
 debug key that no existing install accepts as an update. Local `assembleRelease` still falls back to the
 debug key, which is fine for a build you install with `adb install -r` once.
+
+## Ruleset on main
+
+GitHub keeps the protection for `main` in a repository ruleset named **Protect main** (Settings › Rules ›
+Rulesets); it is not a file in this repository. It enforces:
+
+- `main` cannot be deleted or force-pushed;
+- changes land through a pull request, with every review thread resolved. Approving reviews are not
+  required: the author cannot approve their own PR, and CodeRabbit is advisory;
+- the `build` check from the Build workflow passes. `dependency-submission` runs only on pushes to `main`
+  and is not a required check;
+- merge commits, squashing and rebasing are all allowed.
+
+No bypass actors are configured. The repository admin can still edit or disable the ruleset in the
+repository settings.
