@@ -1,11 +1,8 @@
-import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-
 val buildVersionName = (findProperty("versionName") as String?) ?: "0.1.0"
 val buildVersionCode = (findProperty("versionCode") as String?)?.toIntOrNull() ?: 1
 
 plugins {
     id("com.android.application")
-    id("org.jetbrains.kotlin.android")
 }
 
 android {
@@ -68,10 +65,6 @@ android {
             )
         }
     }
-}
-
-kotlin {
-    compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
 }
 
 dependencies {
