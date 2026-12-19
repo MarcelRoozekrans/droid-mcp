@@ -29,6 +29,7 @@ import io.github.droidmcp.server.Guard
 import io.github.droidmcp.server.Net
 import io.github.droidmcp.shizuku.ShizukuShell
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -159,6 +160,36 @@ class AndroidTools(private val app: App) {
                 if (!Actions.tapAt(svc, x, y)) throw ToolError("Tap gesture was cancelled")
                 settled(svc, "Tapped at $x,$y")
             }
+        },
+
+        ToolDef(
+            name = "tap_many",
+            title = "Tap many points",
+            description = "Tap several screen points in one call, without per-tap round trips. Use it for " +
+                "repeated taps (e.g. 25 taps on one point), double taps (repeat the point twice) or a sequence " +
+                "of taps planned from one screenshot. Points are x,y pairs separated by ';' or newlines, " +
+                "at most 100. Each tap is a short gesture at that point, spaced by interval_ms; wait_ms adds a " +
+                "pause after the last tap. Returns once the screen has settled.",
+            inputSchema = Schema.obj(
+                "points" to Schema.str("Points as x,y pairs separated by ';' or newlines, e.g. \"380,2428;380,2428\""),
+                "interval_ms" to Schema.int("Pause between taps (default 150, range 0-2000)"),
+                "wait_ms" to Schema.int("Extra pause after the last tap, before settling (default 0, range 0-5000)"),
+                required = listOf("points"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val points = parsePoints(c.requireString("points"))
+            val interval = (c.int("interval_ms") ?: 150).toLong().coerceIn(0, 2000)
+            val waitMs = (c.int("wait_ms") ?: 0).toLong().coerceIn(0, 5000)
+            val start = SystemClock.uptimeMillis()
+            for ((i, p) in points.withIndex()) {
+                if (!Actions.tapAt(svc, p.first, p.second)) {
+                    throw ToolError("Tap gesture was cancelled at point ${p.first},${p.second}")
+                }
+                if (i < points.lastIndex && interval > 0) delay(interval)
+            }
+            if (waitMs > 0) delay(waitMs)
+            settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
         },
 
         ToolDef(
