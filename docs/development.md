@@ -2,7 +2,7 @@
 
 ## Build
 
-Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 35). Gradle comes with the wrapper. CI runs
+Requirements: JDK 17+ and the Android SDK (platform 35, build-tools 36.0.0). Gradle comes with the wrapper. CI runs
 the build on JDK 25.
 
 ```bash

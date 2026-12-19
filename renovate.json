@@ -7,11 +7,11 @@
     {
       "description": "AGP, Gradle, Kotlin and Java majors cannot pass separately; land them in one PR",
       "matchPackageNames": [
-        "com.android.application",
+        "com.android.application:com.android.application.gradle.plugin",
+        "org.jetbrains.kotlin.android:org.jetbrains.kotlin.android.gradle.plugin",
         "com.android.tools.build:gradle",
-        "gradle",
-        "org.jetbrains.kotlin.android",
         "org.jetbrains.kotlin:kotlin-gradle-plugin",
+        "gradle",
         "java-jdk"
       ],
       "matchUpdateTypes": ["major"],
