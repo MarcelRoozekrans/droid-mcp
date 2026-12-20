@@ -15,7 +15,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import java.util.concurrent.ConcurrentHashMap
 
 /** Hooks for policy (confirmation, audit) around every tool call. */
 interface ToolGate {
@@ -32,8 +31,9 @@ interface ToolGate {
  *
  * Tool calls run one at a time (a global mutex). That keeps phone input sane and means
  * nothing else can act on the screen while the user is answering a confirmation prompt.
- * A client can cancel an active or queued call with `notifications/cancelled`, or cancel every
- * call of its HTTP session with `DELETE /mcp`; handlers see [ToolCall.isCancelled] between steps.
+ * A client with an MCP session can cancel an active or queued call with `notifications/cancelled`,
+ * or cancel every call of its session with `DELETE /mcp`; handlers see [ToolCall.isCancelled]
+ * between steps. Sessionless calls have no cancellation identity and cannot be cancelled.
  */
 class McpDispatcher(
     private val serverName: String,
@@ -43,8 +43,6 @@ class McpDispatcher(
     private val gate: ToolGate = ToolGate.AllowAll,
 ) {
     private val callLock = Mutex()
-    private data class ActiveKey(val client: String?, val requestId: String)
-    private val activeCalls = ConcurrentHashMap<ActiveKey, ToolCall>()
 
     companion object {
         val SUPPORTED_VERSIONS = listOf("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -65,7 +63,7 @@ class McpDispatcher(
         msg is JsonObject && (msg["method"] as? JsonPrimitive)?.contentOrNull == "initialize"
 
     /** Handles one message. Returns null for notifications and client responses. */
-    suspend fun handle(msg: JsonElement, client: String? = null): JsonObject? {
+    suspend fun handle(msg: JsonElement, session: SessionState? = null): JsonObject? {
         if (msg !is JsonObject) return error(null, INVALID_REQUEST, "Invalid Request")
         val id = msg["id"]
         val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
@@ -74,8 +72,12 @@ class McpDispatcher(
         val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
         if (id == null) {
             // notifications/initialized, cancelled, ... get no reply; a cancellation is applied
-            // immediately, without taking the call lock of the call it cancels.
-            if (method == "notifications/cancelled") cancelFromNotification(params, client)
+            // immediately, without taking the call lock of the call it cancels. Without a session
+            // there is no shared identity to cancel by, so a sessionless notification is ignored.
+            if (method == "notifications/cancelled" && isJsonRpc20(msg)) {
+                val requestId = params["requestId"]
+                if (requestId != null) session?.cancelRequest(requestId.toString())
+            }
             return null
         }
 
@@ -84,7 +86,7 @@ class McpDispatcher(
                 "initialize" -> result(id, initialize(params))
                 "ping" -> result(id, JsonObject(emptyMap()))
                 "tools/list" -> result(id, listTools())
-                "tools/call" -> callTool(id, params, client)
+                "tools/call" -> callTool(id, params, session)
                 "resources/list" -> result(id, buildJsonObject { putJsonArray("resources") {} })
                 "resources/templates/list" -> result(id, buildJsonObject { putJsonArray("resourceTemplates") {} })
                 "prompts/list" -> result(id, buildJsonObject { putJsonArray("prompts") {} })
@@ -133,25 +135,27 @@ class McpDispatcher(
         }
     }
 
-    private fun cancelFromNotification(params: JsonObject, client: String?) {
-        val requestId = params["requestId"] ?: return
-        activeCalls[ActiveKey(client, requestId.toString())]?.cancel()
+    private fun isJsonRpc20(msg: JsonObject): Boolean {
+        val version = msg["jsonrpc"] as? JsonPrimitive ?: return false
+        return version.isString && version.content == "2.0"
     }
 
-    /** Cancels every active or queued call admitted under [client], e.g. when its session is deleted. */
-    fun cancelClient(client: String) {
-        activeCalls.forEach { (key, call) -> if (key.client == client) call.cancel() }
-    }
-
-    private suspend fun callTool(id: JsonElement, params: JsonObject, client: String?): JsonObject {
+    private suspend fun callTool(id: JsonElement, params: JsonObject, session: SessionState?): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull
             ?: return error(id, INVALID_PARAMS, "Missing tool name")
         val tool = tools().firstOrNull { it.name == name }
             ?: return error(id, INVALID_PARAMS, "Unknown tool: $name")
         val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
         val call = ToolCall(name, args)
-        val key = ActiveKey(client, id.toString())
-        activeCalls[key] = call
+        val requestId = id.toString()
+        if (session != null) {
+            when (session.admit(requestId, call)) {
+                SessionState.Admission.Duplicate -> return error(id, INVALID_REQUEST, "Duplicate request id in flight")
+                SessionState.Admission.Closed ->
+                    return result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
+                SessionState.Admission.Accepted -> Unit
+            }
+        }
         try {
             val res = callLock.withLock {
                 val started = System.nanoTime()
@@ -170,17 +174,17 @@ class McpDispatcher(
             }
             return result(id, res.toJson())
         } finally {
-            activeCalls.remove(key, call)
+            if (session != null) session.release(requestId, call)
         }
     }
 
     /** Processes a POST body: a single message or (pre-2025-06-18) a batch. */
-    suspend fun handleBody(body: JsonElement, client: String? = null): JsonElement? = when (body) {
+    suspend fun handleBody(body: JsonElement, session: SessionState? = null): JsonElement? = when (body) {
         is JsonArray -> {
             if (body.isEmpty()) error(null, INVALID_REQUEST, "Empty batch")
-            else body.mapNotNull { handle(it, client) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
+            else body.mapNotNull { handle(it, session) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
         }
-        else -> handle(body, client)
+        else -> handle(body, session)
     }
 }
 

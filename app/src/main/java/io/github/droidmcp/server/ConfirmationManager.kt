@@ -8,6 +8,7 @@ import android.content.Context
 import android.content.Intent
 import io.github.droidmcp.App
 import io.github.droidmcp.R
+import io.github.droidmcp.mcp.ToolCall
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -25,8 +26,10 @@ class ConfirmationManager(private val ctx: Context) {
     private val ids = AtomicInteger(1000)
     private val nm = ctx.getSystemService(NotificationManager::class.java)
 
-    suspend fun request(title: String, detail: String, timeoutMs: Long = 60_000): Boolean {
-        if (!nm.areNotificationsEnabled()) return false
+    suspend fun request(
+        title: String, detail: String, timeoutMs: Long = 60_000, call: ToolCall? = null,
+    ): Boolean {
+        if (!nm.areNotificationsEnabled() || call?.isCancelled == true) return false
         val id = ids.incrementAndGet()
         val answer = CompletableDeferred<Boolean>()
         pending[id] = answer
@@ -55,11 +58,24 @@ class ConfirmationManager(private val ctx: Context) {
         nm.notify(id, n)
 
         return try {
-            withTimeoutOrNull(timeoutMs) { answer.await() } ?: false
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000
+            var result: Boolean? = null
+            while (result == null) {
+                // A cancelled call must not keep the prompt open (or hold the dispatcher lock) until timeout.
+                if (call?.isCancelled == true) break
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMs <= 0) break
+                result = withTimeoutOrNull(minOf(remainingMs, CANCEL_POLL_MS)) { answer.await() }
+            }
+            result ?: false
         } finally {
             pending.remove(id)
             nm.cancel(id)
         }
+    }
+
+    private companion object {
+        const val CANCEL_POLL_MS = 100L
     }
 
     fun resolve(id: Int, allow: Boolean) {

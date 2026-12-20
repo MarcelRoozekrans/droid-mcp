@@ -12,7 +12,10 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonObject
 
 /** An expected tool failure. Reported to the model as a result with isError = true. */
-class ToolError(message: String) : Exception(message)
+open class ToolError(message: String) : Exception(message)
+
+/** The client cancelled the call, e.g. while a confirmation prompt was pending. */
+class ToolCancelledException : ToolError("Request cancelled")
 
 class ToolResult(val content: List<Content>, val isError: Boolean = false) {
     sealed interface Content
@@ -43,7 +46,18 @@ class ToolCall(val name: String, val args: JsonObject) {
     @Volatile var isCancelled: Boolean = false
         private set
 
-    internal fun cancel() { isCancelled = true }
+    private val cancelLock = Any()
+
+    internal fun cancel() { synchronized(cancelLock) { isCancelled = true } }
+
+    /**
+     * Runs [block] under the cancellation lock unless the call is already cancelled, so a
+     * concurrent [cancel] either happens before [block] (returns null) or after it has run.
+     * [block] must not suspend: only the gesture submission goes inside.
+     */
+    internal fun <T> ifActive(block: () -> T): T? = synchronized(cancelLock) {
+        if (isCancelled) null else block()
+    }
 
     private fun prim(key: String): JsonPrimitive? {
         val v = args[key] ?: return null

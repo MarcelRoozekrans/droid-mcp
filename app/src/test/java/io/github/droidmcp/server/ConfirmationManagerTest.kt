@@ -2,9 +2,12 @@ package io.github.droidmcp.server
 
 import android.app.NotificationManager
 import android.content.Context
+import io.github.droidmcp.mcp.ToolCall
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -44,6 +47,20 @@ class ConfirmationManagerTest {
         try {
             confirm.resolve(postedNotificationId(), false)
             assertFalse(answer.await())
+        } finally {
+            answer.cancel()
+        }
+    }
+
+    @Test fun aCancelledCallDismissesThePendingPromptPromptly() = runBlocking {
+        val confirm = ConfirmationManager(ctx)
+        val call = ToolCall("tap", JsonObject(emptyMap()))
+        val answer = async(Dispatchers.Default) { confirm.request("Allow?", "detail", timeoutMs = 5_000, call = call) }
+        try {
+            postedNotificationId()
+            call.cancel()
+            assertFalse(withTimeout(2_000) { answer.await() })
+            assertTrue("the confirmation notification should be gone", shadowOf(nm).activeNotifications.isEmpty())
         } finally {
             answer.cancel()
         }

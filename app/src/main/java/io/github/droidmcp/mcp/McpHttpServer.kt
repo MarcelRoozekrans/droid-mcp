@@ -54,10 +54,8 @@ class McpHttpServer(
                     }
                     delete {
                         if (guard(call)) {
-                            call.request.headers[SESSION_HEADER]?.let {
-                                dispatcher.cancelClient(it)
-                                sessions.remove(it)
-                            }
+                            // Removing the session closes its state, which cancels its active calls.
+                            call.request.headers[SESSION_HEADER]?.let { sessions.remove(it) }
                             call.respond(HttpStatusCode.OK)
                         }
                     }
@@ -111,13 +109,17 @@ class McpHttpServer(
 
         val isInit = dispatcher.isInitialize(body)
         val presentedSession = call.request.headers[SESSION_HEADER]
-        if (!isInit && presentedSession != null && !sessions.touch(presentedSession)) {
-            // Unknown/expired session (e.g. the app restarted): client must re-initialize.
-            call.respondText("Session not found", status = HttpStatusCode.NotFound)
-            return
+        var sessionState: SessionState? = null
+        if (!isInit && presentedSession != null) {
+            sessionState = sessions.acquire(presentedSession)
+            if (sessionState == null) {
+                // Unknown/expired session (e.g. the app restarted): client must re-initialize.
+                call.respondText("Session not found", status = HttpStatusCode.NotFound)
+                return
+            }
         }
 
-        val response = dispatcher.handleBody(body, presentedSession)
+        val response = dispatcher.handleBody(body, sessionState)
         if (isInit && response != null) {
             call.response.header(SESSION_HEADER, sessions.create())
         }

@@ -232,17 +232,18 @@ class McpTest {
     }
 
     @Test fun aCancelledNotificationStopsTheBatchBeforeTheNextTap() = runBlocking {
+        val session = SessionState()
         val call = Json.parseToJsonElement(
             """{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
         )
-        val running = async(Dispatchers.Default) { dispatcher.handle(call, client = "session-A") }
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, session) }
         batchStarted.await()
         assertNull(
             dispatcher.handle(
                 Json.parseToJsonElement(
                     """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":40,"reason":"stop"}}""",
                 ),
-                client = "session-A",
+                session,
             ),
         )
         releaseFirstTap.complete(Unit)
@@ -251,6 +252,102 @@ class McpTest {
         assertEquals(
             "Tap batch cancelled before point 2,2 after 1 of 3 taps were applied.",
             result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        assertEquals(1, batchApplied)
+    }
+
+    @Test fun aCancellationWithAWrongJsonRpcVersionIsIgnored() = runBlocking {
+        val session = SessionState()
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":42,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, session) }
+        batchStarted.await()
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"1.0","method":"notifications/cancelled","params":{"requestId":42}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertFalse(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(3, batchApplied)
+    }
+
+    @Test fun aSessionlessCallIsNotCancelledByANotification() = runBlocking {
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":43,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call) }
+        batchStarted.await()
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":43}}""",
+            ),
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertFalse(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(3, batchApplied)
+    }
+
+    @Test fun aDuplicateInFlightRequestIdInTheSameSessionIsRejected() = runBlocking {
+        val session = SessionState()
+        val first = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(first, session) }
+        batchStarted.await()
+        val duplicate = dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"batch","arguments":{"points":"3,3"}}}""",
+            ),
+            session,
+        )!!
+        assertEquals(McpDispatcher.INVALID_REQUEST, duplicate["error"]!!.jsonObject["code"]!!.jsonPrimitive.int)
+        @Suppress("UNUSED_VARIABLE")
+        val ignored = dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":44}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        running.await()
+        assertEquals(1, batchApplied)
+    }
+
+    @Test fun aCancelledCallRefusesSubmission() {
+        val call = ToolCall("batch", JsonObject(emptyMap()))
+        assertEquals(42, call.ifActive { 42 })
+        call.cancel()
+        assertTrue(call.isCancelled)
+        assertNull(call.ifActive { 42 })
+    }
+
+    @Test fun closingASessionStopsRemainingElementsOfAnAcceptedBatch() = runBlocking {
+        val session = SessionState()
+        val body = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","id":60,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}},{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"batch","arguments":{"points":"4,4"}}}]""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handleBody(body, session) }
+        batchStarted.await()
+        session.close()
+        releaseFirstTap.complete(Unit)
+        val answers = running.await() as JsonArray
+        assertEquals(2, answers.size)
+        val first = answers[0].jsonObject["result"]!!.jsonObject
+        assertTrue(first["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Tap batch cancelled before point 2,2 after 1 of 3 taps were applied.",
+            first["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        val second = answers[1].jsonObject["result"]!!.jsonObject
+        assertTrue(second["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Request cancelled: the session was deleted",
+            second["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         )
         assertEquals(1, batchApplied)
     }
