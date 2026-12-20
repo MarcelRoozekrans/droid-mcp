@@ -41,7 +41,7 @@ class ToolDef(
 )
 
 /** Typed access to tool arguments; type mismatches become a [ToolError]. */
-class ToolCall(val name: String, val args: JsonObject) {
+class ToolCall(val name: String, val args: JsonObject, val clientKey: String? = null) {
     /** Set when the client cancels the request or ends its session while the call is active. */
     @Volatile var isCancelled: Boolean = false
         private set

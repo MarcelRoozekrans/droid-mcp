@@ -49,13 +49,33 @@ Lists the current UI. Read-only.
 | `include_system` | bool | false | Also include the status bar and navigation bar windows. Dialogs and the notification shade are always included. |
 
 ### `screenshot`
-Captures the screen as a JPEG. Read-only.
+Captures the screen as a JPEG. Read-only. The image is preprocessed on the device: crop first, then
+downscale to `max_size`, then JPEG-encode. Smaller images cost fewer tokens and speed up every later
+model turn.
 
 | Argument | Type | Default | |
 |---|---|---|---|
-| `max_size` | int | 1024 | Longest side in pixels, 256–2048. |
+| `max_size` | int | 1024 | Longest side of the returned image in pixels, 256–2048; applies after cropping. |
 | `quality` | int | 70 | JPEG quality, 30–95. |
 | `mark_elements` | bool | false | Draws a box and its ref on every interactive element, and also returns the matching element list. This takes a fresh snapshot, so earlier refs become stale. |
+| `region` | string | none | Crop area in device pixels as `x,y,w,h` before scaling. Keeps the panel you need sharp at the same token budget. Cannot be combined with `only_changed`. |
+| `only_changed` | bool | false | Compare a 4px average-luma grid with this MCP session's previous full screenshot and crop to the changed area (expanded by 24 device px). Returns text-only `{"changed":false}` with no image when nothing changed. The first call for a session (or a sessionless call) returns the full frame with `"baseline":"first"` or `"baseline":"none"`. |
+
+When an image is cropped (by `region` or `only_changed`), the result includes one JSON text line with
+`region`, the encoded `image` size and `scale_x` / `scale_y` (full-precision ratios;
+`device_x = region_x + pixel_x / scale_x`, `device_y = region_y + pixel_y / scale_y`). Both ratios are
+reported because each dimension scales and rounds independently for narrow crops. `only_changed` also
+reports `changed` and the number of changed luma `cells`. Full-frame `screenshot` calls, including
+`only_changed`, advance that session's baseline after the image encodes successfully; `region` calls do
+not. `only_changed` with `mark_elements=true` does not take an element snapshot on the unchanged result,
+so existing refs stay valid. If an image reply is lost or encoding fails before you saw it, call a full
+`screenshot` (omit `only_changed`) to restore the complete current view and reset the baseline.
+Baselines are kept per MCP session (bounded to the last 8 active sessions) so one client cannot advance
+another's change view.
+
+Example: after tapping Upgrade in a panel, request `screenshot({ region: "300,600,620,900", max_size: 512, quality: 45 })`
+to read only the panel; or `screenshot({ only_changed: true, max_size: 512, quality: 45 })` to get the
+small changed area (or just `{"changed":false}`).
 
 Apps that set `FLAG_SECURE` return an error instead of an image. Use `get_screen` for those.
 

@@ -75,6 +75,29 @@ class ScreenSenseTest {
         assertEquals(before.hash, after.hash)
     }
 
+    @Test fun snapshotAndChangedRegionFindTheChangedArea() {
+        val w2 = 200
+        val h2 = 200
+        val base = IntArray(w2 * h2) { 0xFF202020.toInt() }
+        val before = ScreenSense.snapshot(base, w2, h2, scale = 4)
+        val changed = base.copyOf()
+        for (y in 100 until 140) for (x in 60 until 100) changed[y * w2 + x] = 0xFFFFFFFF.toInt()
+        val after = ScreenSense.snapshot(changed, w2, h2, scale = 4)
+        val diff = ScreenSense.changedRegion(before, after, padding = 12)!!
+        assertTrue("x=${diff.x}", diff.x <= 60)
+        assertTrue("y=${diff.y}", diff.y <= 100)
+        assertTrue("right=${diff.x + diff.w}", diff.x + diff.w >= 100)
+        assertTrue("bottom=${diff.y + diff.h}", diff.y + diff.h >= 140)
+        assertTrue(diff.cells > 0)
+        assertEquals(null, ScreenSense.changedRegion(before, before))
+    }
+
+    @Test fun changedRegionIsNullForIncompatibleSnapshots() {
+        val a = ScreenSense.snapshot(IntArray(100) { 0xFF202020.toInt() }, 10, 10, scale = 4)
+        val b = ScreenSense.snapshot(IntArray(400) { 0xFF202020.toInt() }, 20, 20, scale = 4)
+        assertEquals(null, ScreenSense.changedRegion(a, b))
+    }
+
     @Test fun theLastPartialSamplingCellIsSweptAndItsBlobCenterStaysInsideTheFrame() {
         // 98 is not a multiple of step 6: floor division would leave the last 2 columns unsampled.
         val w2 = 98

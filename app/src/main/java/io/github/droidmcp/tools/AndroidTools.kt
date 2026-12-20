@@ -47,6 +47,8 @@ import kotlin.math.roundToInt
 class AndroidTools(private val app: App) {
     private val guard = Guard(app)
     private val pm get() = app.packageManager
+    /** Per-session baseline of the previous full screenshot's luma snapshot (bounded LRU). */
+    private val screenshotBaselines = LinkedHashMap<String, ScreenSense.FrameSnapshot>()
 
     private fun appLabel(pkg: String?): String? = pkg?.let {
         runCatching { pm.getApplicationLabel(pm.getApplicationInfo(it, 0)).toString() }.getOrDefault(it)
@@ -118,25 +120,107 @@ class AndroidTools(private val app: App) {
             name = "screenshot",
             title = "Screenshot",
             description = "Capture the screen as a JPEG. Use it for visual content that the element list can't describe " +
-                "(images, maps, games, charts). With mark_elements=true, element refs are drawn on the image and the " +
+                "(images, maps, games, charts). Use region=\"x,y,w,h\" (device pixels) to crop to the panel or area " +
+                "you need before scaling; a cropped image stays sharper at the same max_size and costs fewer tokens. " +
+                "Use only_changed=true to crop to the area that changed since this MCP session's previous full " +
+                "screenshot, or get text-only {\"changed\":false} when nothing changed. When an image is cropped the " +
+                "result includes a JSON line with region, image size and scale_x/scale_y (device_x = region_x + " +
+                "px / scale_x, device_y = region_y + py / scale_y). only_changed advances the session baseline; if " +
+                "a reply is lost or encoding fails, request a full screenshot (omit only_changed) to restore the " +
+                "complete current view. With mark_elements=true, element refs are drawn on the image and the " +
                 "matching element list is returned too (a fresh snapshot, so earlier refs become stale).",
             inputSchema = Schema.obj(
-                "max_size" to Schema.int("Longest side in pixels (default 1024, max 2048)"),
+                "max_size" to Schema.int("Longest side in pixels of the returned image (default 1024, max 2048); applies after cropping"),
                 "quality" to Schema.int("JPEG quality 30-95 (default 70)"),
                 "mark_elements" to Schema.bool("Draw interactive element refs onto the screenshot (default false)"),
+                "region" to Schema.str("Crop area in device pixels as x,y,w,h before scaling; cannot be combined with only_changed"),
+                "only_changed" to Schema.bool("Crop to what changed since this MCP session's previous full screenshot (text-only when unchanged); default false"),
             ),
             readOnly = true,
         ) { c ->
             val svc = PilotService.require()
             val marked = c.bool("mark_elements") ?: false
-            val snap = if (marked) Screen.snapshot(svc) else null
+            val onlyChanged = c.bool("only_changed") ?: false
+            val regionSpec = c.string("region")
+            if (onlyChanged && regionSpec != null) throw ToolError("only_changed cannot be combined with region")
+            val maxSize = (c.int("max_size") ?: 1024).coerceIn(256, 2048)
+            val quality = (c.int("quality") ?: 70).coerceIn(30, 95)
             val bmp = svc.screenshot()
-            if (snap != null) drawMarks(bmp, snap)
-            val jpeg = withContext(Dispatchers.Default) {
-                encode(bmp, (c.int("max_size") ?: 1024).coerceIn(256, 2048), (c.int("quality") ?: 70).coerceIn(30, 95))
+            // Build element info next to the capture; refs are published only when the image is returned.
+            val pendingSnap = if (marked) Screen.buildSnapshot(svc) else null
+            val fullW = bmp.width
+            val fullH = bmp.height
+            val region = regionSpec?.let { parseRegion(it, fullW, fullH) }
+
+            var cropRegion: ImageRegion? = region
+            var changedFlag: Boolean? = null
+            var changedCells: Int? = null
+            var baselineNote: String? = null
+            var baselineToStore: ScreenSense.FrameSnapshot? = null
+            val baseKey = c.clientKey
+            if (region == null) {
+                if (baseKey != null) {
+                    val pixels = IntArray(fullW * fullH)
+                    bmp.getPixels(pixels, 0, fullW, 0, 0, fullW, fullH)
+                    val current = withContext(Dispatchers.Default) { ScreenSense.snapshot(pixels, fullW, fullH) }
+                    val previous = screenshotBaselines[baseKey]
+                    val hadBaseline = previous != null && previous.width == fullW &&
+                        previous.height == fullH && previous.scale == current.scale
+                    if (onlyChanged) {
+                        val diff = if (hadBaseline) {
+                            withContext(Dispatchers.Default) { ScreenSense.changedRegion(previous, current) }
+                        } else null
+                        if (hadBaseline && diff == null) {
+                            // Nothing changed: refresh LRU recency, keep the baseline and return no image/refs.
+                            touchBaseline(baseKey)
+                            return@ToolDef ToolResult.text("{\"changed\":false}")
+                        }
+                        changedFlag = true
+                        if (diff != null) {
+                            cropRegion = ImageRegion(diff.x, diff.y, diff.w, diff.h)
+                            changedCells = diff.cells
+                        } else {
+                            cropRegion = ImageRegion(0, 0, fullW, fullH)
+                            baselineNote = "first"
+                        }
+                    }
+                    baselineToStore = current
+                } else if (onlyChanged) {
+                    changedFlag = true
+                    baselineNote = "none"
+                    cropRegion = ImageRegion(0, 0, fullW, fullH)
+                }
             }
+
+            if (pendingSnap != null) drawMarks(bmp, pendingSnap)
+            val r = cropRegion
+            val source = if (r != null && !(r.x == 0 && r.y == 0 && r.w == fullW && r.h == fullH)) {
+                Bitmap.createBitmap(bmp, r.x, r.y, r.w, r.h)
+            } else bmp
+            val jpeg = withContext(Dispatchers.Default) { encode(source, maxSize, quality) }
+            if (source !== bmp) {
+                source.recycle()
+                bmp.recycle()
+            }
+            // Advance the baseline and publish refs only after the image encoded successfully.
+            if (baseKey != null && baselineToStore != null) storeBaseline(baseKey, baselineToStore)
+            if (pendingSnap != null) Screen.publish(pendingSnap)
             val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
-            if (snap != null) content += ToolResult.Text(snap.text)
+            if (r != null || changedFlag != null) {
+                val parts = ArrayList<String>()
+                if (r != null) {
+                    val (iw, ih) = scaledSize(r.w, r.h, maxSize)
+                    parts += "\"region\":\"${r.x},${r.y},${r.w},${r.h}\""
+                    parts += "\"image\":\"${iw}x${ih}\""
+                    parts += "\"scale_x\":${iw.toDouble() / r.w}"
+                    parts += "\"scale_y\":${ih.toDouble() / r.h}"
+                }
+                if (changedFlag != null) parts += "\"changed\":$changedFlag"
+                changedCells?.let { parts += "\"cells\":$it" }
+                baselineNote?.let { parts += "\"baseline\":\"$it\"" }
+                content += ToolResult.Text("{" + parts.joinToString(",") + "}")
+            }
+            if (pendingSnap != null) content += ToolResult.Text(pendingSnap.text)
             ToolResult(content)
         },
 
@@ -598,14 +682,34 @@ class AndroidTools(private val app: App) {
         }
     }
 
+    private fun storeBaseline(key: String, snapshot: ScreenSense.FrameSnapshot) {
+        if (!screenshotBaselines.containsKey(key) && screenshotBaselines.size >= 8) {
+            val oldest = screenshotBaselines.keys.firstOrNull() ?: return
+            screenshotBaselines.remove(oldest)
+        }
+        screenshotBaselines.remove(key)
+        screenshotBaselines[key] = snapshot
+    }
+
+    private fun touchBaseline(key: String) {
+        val snapshot = screenshotBaselines.remove(key) ?: return
+        screenshotBaselines[key] = snapshot
+    }
+
+    private fun scaledSize(w: Int, h: Int, maxSize: Int): Pair<Int, Int> {
+        val longest = max(w, h)
+        if (longest <= maxSize) return w to h
+        val f = maxSize.toFloat() / longest
+        return max(1, (w * f).roundToInt()) to max(1, (h * f).roundToInt())
+    }
+
     private fun encode(src: Bitmap, maxSize: Int, quality: Int): String {
-        val longest = max(src.width, src.height)
-        val bmp = if (longest > maxSize) {
-            val f = maxSize.toFloat() / longest
-            Bitmap.createScaledBitmap(src, (src.width * f).roundToInt(), (src.height * f).roundToInt(), true)
-        } else src
+        val (w, h) = scaledSize(src.width, src.height, maxSize)
+        val bmp = if (w != src.width || h != src.height) Bitmap.createScaledBitmap(src, w, h, true) else src
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        val encoded = bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        if (bmp !== src) bmp.recycle()
+        if (!encoded) throw ToolError("Could not encode the screenshot as JPEG")
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 }

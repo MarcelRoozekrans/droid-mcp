@@ -181,4 +181,92 @@ object ScreenSense {
         }
         return java.lang.Long.toHexString(hash).padStart(16, '0')
     }
+
+    /**
+     * Downscaled luma snapshot used to find what changed between screenshots. Each cell is the
+     * average luma of a [scale]x[scale] device-pixel block; it is pure data so it can be compared
+     * and unit tested on the JVM.
+     */
+    class FrameSnapshot internal constructor(
+        val width: Int,
+        val height: Int,
+        val scale: Int,
+        val cols: Int,
+        val rows: Int,
+        internal val luma: ByteArray,
+    )
+
+    data class ChangedRegion(val x: Int, val y: Int, val w: Int, val h: Int, val cells: Int)
+
+    fun snapshot(pixels: IntArray, width: Int, height: Int, scale: Int = 4): FrameSnapshot {
+        require(pixels.size == width * height) { "pixel buffer does not match ${width}x$height" }
+        val s = scale.coerceIn(2, 16)
+        val cols = (width + s - 1) / s
+        val rows = (height + s - 1) / s
+        val luma = ByteArray(cols * rows)
+        for (cy in 0 until rows) {
+            val y0 = cy * s
+            val y1 = min(height, y0 + s)
+            for (cx in 0 until cols) {
+                val x0 = cx * s
+                val x1 = min(width, x0 + s)
+                var sum = 0
+                var n = 0
+                for (y in y0 until y1) {
+                    val row = y * width
+                    for (x in x0 until x1) {
+                        val p = pixels[row + x]
+                        sum += (((p shr 16) and 0xFF) * 299 + ((p shr 8) and 0xFF) * 587 + (p and 0xFF) * 114) / 1000
+                        n++
+                    }
+                }
+                luma[cy * cols + cx] = (if (n == 0) 0 else sum / n).toByte()
+            }
+        }
+        return FrameSnapshot(width, height, s, cols, rows, luma)
+    }
+
+    /**
+     * Bounding box of the device-pixel cells whose average luma changed by at least [threshold]
+     * between [previous] and [current], expanded by [padding] on every side and clamped to the
+     * frame. Null when nothing changed or the snapshots cannot be compared.
+     */
+    fun changedRegion(
+        previous: FrameSnapshot,
+        current: FrameSnapshot,
+        threshold: Int = 12,
+        padding: Int = 24,
+    ): ChangedRegion? {
+        if (previous.width != current.width || previous.height != current.height ||
+            previous.scale != current.scale || previous.cols != current.cols || previous.rows != current.rows
+        ) return null
+        val cols = current.cols
+        var minCx = cols
+        var minCy = current.rows
+        var maxCx = -1
+        var maxCy = -1
+        var cells = 0
+        for (cy in 0 until current.rows) {
+            val row = cy * cols
+            for (cx in 0 until cols) {
+                val diff = kotlin.math.abs(
+                    (current.luma[row + cx].toInt() and 0xFF) - (previous.luma[row + cx].toInt() and 0xFF),
+                )
+                if (diff >= threshold) {
+                    cells++
+                    if (cx < minCx) minCx = cx
+                    if (cx > maxCx) maxCx = cx
+                    if (cy < minCy) minCy = cy
+                    if (cy > maxCy) maxCy = cy
+                }
+            }
+        }
+        if (cells == 0) return null
+        val s = current.scale
+        val x0 = max(0, minCx * s - padding)
+        val y0 = max(0, minCy * s - padding)
+        val x1 = min(current.width, (maxCx + 1) * s + padding)
+        val y1 = min(current.height, (maxCy + 1) * s + padding)
+        return ChangedRegion(x0, y0, x1 - x0, y1 - y0, cells)
+    }
 }

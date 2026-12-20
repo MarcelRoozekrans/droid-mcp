@@ -437,6 +437,30 @@ class McpTest {
         assertFalse(retry["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
     }
 
+    @Test fun toolCallCarriesTheSessionKeyButSessionlessCallsDoNot() = runBlocking {
+        var seen: String? = "unset"
+        val keyTool = ToolDef("key", "Key", "Captures clientKey", Schema.obj()) { c ->
+            seen = c.clientKey
+            ToolResult.text("ok")
+        }
+        val d = McpDispatcher("t", "1", "i", { listOf(keyTool) })
+        val first = SessionState()
+        val second = SessionState()
+        assertFalse(first.key == second.key)
+        d.handle(
+            Json.parseToJsonElement("""{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"key"}}"""),
+            first,
+        )
+        assertEquals(first.key, seen)
+        d.handle(
+            Json.parseToJsonElement("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"key"}}"""),
+            second,
+        )
+        assertEquals(second.key, seen)
+        d.handle(Json.parseToJsonElement("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"key"}}"""))
+        assertNull(seen)
+    }
+
     @Test fun numericRequestIdsAreCanonicalizedForCancellation() = runBlocking {
         val session = SessionState()
         val call = Json.parseToJsonElement(

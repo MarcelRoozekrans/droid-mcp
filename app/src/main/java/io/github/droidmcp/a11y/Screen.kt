@@ -17,7 +17,11 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object Screen {
     class Element(val ref: String, val node: AccessibilityNodeInfo, val bounds: Rect, val label: String, val interactive: Boolean)
-    class Snapshot(val text: String, val elements: List<Element>)
+    class Snapshot internal constructor(
+        val text: String,
+        val elements: List<Element>,
+        internal val refs: Map<String, AccessibilityNodeInfo>,
+    )
 
     private val refs = ConcurrentHashMap<String, AccessibilityNodeInfo>()
     private val counter = AtomicInteger(0)
@@ -27,9 +31,20 @@ object Screen {
         return "e" + counter.incrementAndGet()
     }
 
+    /** Builds a snapshot and publishes its refs immediately. */
     @Synchronized
     fun snapshot(svc: PilotService, filter: String? = null, maxElements: Int = 200, includeSystem: Boolean = false): Snapshot {
-        refs.clear()
+        val snap = buildSnapshot(svc, filter, maxElements, includeSystem)
+        publish(snap)
+        return snap
+    }
+
+    /**
+     * Builds a snapshot without touching the published refs. Callers that may discard the result
+     * (screenshot's unchanged branch) use this and call [publish] only when returning the refs.
+     */
+    fun buildSnapshot(svc: PilotService, filter: String? = null, maxElements: Int = 200, includeSystem: Boolean = false): Snapshot {
+        val localRefs = HashMap<String, AccessibilityNodeInfo>()
         val size = svc.screenSize()
         val screenArea = size.x.toLong() * size.y
         val windows = runCatching { svc.windows }.getOrDefault(emptyList()).sortedByDescending { it.layer }
@@ -54,7 +69,7 @@ object Screen {
             if (f != null && !label.lowercase().contains(f) && id?.lowercase()?.contains(f) != true) return false
             if (elements.size >= maxElements) { truncated++; return false }
             val ref = nextRef()
-            refs[ref] = n
+            localRefs[ref] = n
             elements += Element(ref, n, b, label, interactive)
             out.append(if (f == null) "  ".repeat(depth) else "").append(describe(ref, n, label, id, b)).append('\n')
             return true
@@ -105,7 +120,14 @@ object Screen {
             )
         }
         if (truncated > 0) out.append("… $truncated more elements not shown (use filter or max_elements)\n")
-        return Snapshot(out.toString(), elements)
+        return Snapshot(out.toString(), elements, localRefs)
+    }
+
+    /** Publishes the refs of a snapshot built with [buildSnapshot], replacing earlier refs. */
+    @Synchronized
+    internal fun publish(snapshot: Snapshot) {
+        refs.clear()
+        refs.putAll(snapshot.refs)
     }
 
     /** Resolves a ref from the latest snapshot, verifying the element still exists. */

@@ -11,6 +11,9 @@ package io.github.droidmcp.mcp
 class SessionState {
     enum class Admission { Accepted, Duplicate, Closed }
 
+    /** Stable identity for per-session tool state such as screenshot change baselines. */
+    val key: String = java.util.UUID.randomUUID().toString()
+
     private val lock = Any()
     private var closed = false
     private var leases = 0
