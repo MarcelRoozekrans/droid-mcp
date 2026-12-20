@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.util.concurrent.ConcurrentHashMap
 
 /** Hooks for policy (confirmation, audit) around every tool call. */
 interface ToolGate {
@@ -31,6 +32,8 @@ interface ToolGate {
  *
  * Tool calls run one at a time (a global mutex). That keeps phone input sane and means
  * nothing else can act on the screen while the user is answering a confirmation prompt.
+ * A client can cancel an active or queued call with `notifications/cancelled`, or cancel every
+ * call of its HTTP session with `DELETE /mcp`; handlers see [ToolCall.isCancelled] between steps.
  */
 class McpDispatcher(
     private val serverName: String,
@@ -40,6 +43,8 @@ class McpDispatcher(
     private val gate: ToolGate = ToolGate.AllowAll,
 ) {
     private val callLock = Mutex()
+    private data class ActiveKey(val client: String?, val requestId: String)
+    private val activeCalls = ConcurrentHashMap<ActiveKey, ToolCall>()
 
     companion object {
         val SUPPORTED_VERSIONS = listOf("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
@@ -60,21 +65,26 @@ class McpDispatcher(
         msg is JsonObject && (msg["method"] as? JsonPrimitive)?.contentOrNull == "initialize"
 
     /** Handles one message. Returns null for notifications and client responses. */
-    suspend fun handle(msg: JsonElement): JsonObject? {
+    suspend fun handle(msg: JsonElement, client: String? = null): JsonObject? {
         if (msg !is JsonObject) return error(null, INVALID_REQUEST, "Invalid Request")
         val id = msg["id"]
         val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
             ?: return if (msg.containsKey("result") || msg.containsKey("error")) null
             else error(id, INVALID_REQUEST, "Missing method")
-        if (id == null) return null // notification (notifications/initialized, cancelled, ...)
-
         val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
+        if (id == null) {
+            // notifications/initialized, cancelled, ... get no reply; a cancellation is applied
+            // immediately, without taking the call lock of the call it cancels.
+            if (method == "notifications/cancelled") cancelFromNotification(params, client)
+            return null
+        }
+
         return try {
             when (method) {
                 "initialize" -> result(id, initialize(params))
                 "ping" -> result(id, JsonObject(emptyMap()))
                 "tools/list" -> result(id, listTools())
-                "tools/call" -> callTool(id, params)
+                "tools/call" -> callTool(id, params, client)
                 "resources/list" -> result(id, buildJsonObject { putJsonArray("resources") {} })
                 "resources/templates/list" -> result(id, buildJsonObject { putJsonArray("resourceTemplates") {} })
                 "prompts/list" -> result(id, buildJsonObject { putJsonArray("prompts") {} })
@@ -123,38 +133,54 @@ class McpDispatcher(
         }
     }
 
-    private suspend fun callTool(id: JsonElement, params: JsonObject): JsonObject {
+    private fun cancelFromNotification(params: JsonObject, client: String?) {
+        val requestId = params["requestId"] ?: return
+        activeCalls[ActiveKey(client, requestId.toString())]?.cancel()
+    }
+
+    /** Cancels every active or queued call admitted under [client], e.g. when its session is deleted. */
+    fun cancelClient(client: String) {
+        activeCalls.forEach { (key, call) -> if (key.client == client) call.cancel() }
+    }
+
+    private suspend fun callTool(id: JsonElement, params: JsonObject, client: String?): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull
             ?: return error(id, INVALID_PARAMS, "Missing tool name")
         val tool = tools().firstOrNull { it.name == name }
             ?: return error(id, INVALID_PARAMS, "Unknown tool: $name")
         val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
         val call = ToolCall(name, args)
-
-        val res = callLock.withLock {
-            val started = System.nanoTime()
-            val r = try {
-                gate.authorize(tool, call)?.let { ToolResult.error(it) } ?: tool.handler(call)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: ToolError) {
-                ToolResult.error(e.message ?: "Tool failed")
-            } catch (e: Exception) {
-                ToolResult.error("Internal error in $name: ${e.javaClass.simpleName}: ${e.message}")
+        val key = ActiveKey(client, id.toString())
+        activeCalls[key] = call
+        try {
+            val res = callLock.withLock {
+                val started = System.nanoTime()
+                val r = try {
+                    if (call.isCancelled) ToolResult.error("Request cancelled before it started")
+                    else gate.authorize(tool, call)?.let { ToolResult.error(it) } ?: tool.handler(call)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: ToolError) {
+                    ToolResult.error(e.message ?: "Tool failed")
+                } catch (e: Exception) {
+                    ToolResult.error("Internal error in $name: ${e.javaClass.simpleName}: ${e.message}")
+                }
+                gate.completed(tool, call, r, (System.nanoTime() - started) / 1_000_000)
+                r
             }
-            gate.completed(tool, call, r, (System.nanoTime() - started) / 1_000_000)
-            r
+            return result(id, res.toJson())
+        } finally {
+            activeCalls.remove(key, call)
         }
-        return result(id, res.toJson())
     }
 
     /** Processes a POST body: a single message or (pre-2025-06-18) a batch. */
-    suspend fun handleBody(body: JsonElement): JsonElement? = when (body) {
+    suspend fun handleBody(body: JsonElement, client: String? = null): JsonElement? = when (body) {
         is JsonArray -> {
             if (body.isEmpty()) error(null, INVALID_REQUEST, "Empty batch")
-            else body.mapNotNull { handle(it) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
+            else body.mapNotNull { handle(it, client) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
         }
-        else -> handle(body)
+        else -> handle(body, client)
     }
 }
 

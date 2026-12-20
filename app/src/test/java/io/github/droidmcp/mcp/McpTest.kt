@@ -1,5 +1,11 @@
 package io.github.droidmcp.mcp
 
+import io.github.droidmcp.tools.parsePoints
+import io.github.droidmcp.tools.tapCancelledMessage
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -32,13 +38,35 @@ class McpTest {
     private val crashing = ToolDef("crash", "Crash", "Throws a non-tool exception", Schema.obj()) { throw IllegalStateException("boom") }
     private val denied = ToolDef("danger", "Danger", "Gated", Schema.obj(), sensitive = true) { ToolResult.text("ran") }
 
+    private val batchStarted = CompletableDeferred<Unit>()
+    private val releaseFirstTap = CompletableDeferred<Unit>()
+    @Volatile private var batchApplied = 0
+
+    private val batch = ToolDef(
+        "batch", "Batch", "Cancellable batch",
+        Schema.obj("points" to Schema.str("points"), required = listOf("points")),
+    ) { c ->
+        val points = parsePoints(c.requireString("points"))
+        var count = 0
+        for ((i, p) in points.withIndex()) {
+            if (c.isCancelled) throw ToolError(tapCancelledMessage(p.first, p.second, count, points.size))
+            count++
+            batchApplied = count
+            if (i == 0) {
+                batchStarted.complete(Unit)
+                releaseFirstTap.await()
+            }
+        }
+        ToolResult.text("applied $count")
+    }
+
     private val gate = object : ToolGate {
         val log = mutableListOf<String>()
         override suspend fun authorize(tool: ToolDef, call: ToolCall) = if (tool.sensitive) "denied" else null
         override fun completed(tool: ToolDef, call: ToolCall, result: ToolResult, millis: Long) { log += tool.name }
     }
 
-    private val dispatcher = McpDispatcher("test", "1.0", "instr", { listOf(echo, failing, crashing, denied) }, gate)
+    private val dispatcher = McpDispatcher("test", "1.0", "instr", { listOf(echo, failing, crashing, denied, batch) }, gate)
 
     private fun req(s: String) = runBlocking { dispatcher.handle(Json.parseToJsonElement(s)) }
 
@@ -59,7 +87,7 @@ class McpTest {
 
     @Test fun toolsListHasSchemasAndAnnotations() {
         val tools = req("""{"jsonrpc":"2.0","id":3,"method":"tools/list"}""")!!["result"]!!.jsonObject["tools"]!!.jsonArray
-        assertEquals(4, tools.size)
+        assertEquals(5, tools.size)
         val e = tools[0].jsonObject
         assertEquals("echo", e["name"]!!.jsonPrimitive.content)
         assertEquals("object", e["inputSchema"]!!.jsonObject["type"]!!.jsonPrimitive.content)
@@ -201,6 +229,55 @@ class McpTest {
         val s = mapOf("Mcp-Session-Id" to init.header("Mcp-Session-Id")!!)
         assertEquals(200, send("DELETE", null, "secret-token", s).code)
         assertEquals(404, post("""{"jsonrpc":"2.0","id":2,"method":"ping"}""", headers = s).code)
+    }
+
+    @Test fun aCancelledNotificationStopsTheBatchBeforeTheNextTap() = runBlocking {
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":40,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, client = "session-A") }
+        batchStarted.await()
+        assertNull(
+            dispatcher.handle(
+                Json.parseToJsonElement(
+                    """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":40,"reason":"stop"}}""",
+                ),
+                client = "session-A",
+            ),
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertTrue(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Tap batch cancelled before point 2,2 after 1 of 3 taps were applied.",
+            result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        assertEquals(1, batchApplied)
+    }
+
+    @Test fun httpDeleteCancelsTheSessionsInFlightBatch() = runBlocking {
+        val init = post("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}""")
+        val headers = mapOf("Mcp-Session-Id" to init.header("Mcp-Session-Id")!!)
+        val responseBody = CompletableDeferred<String>()
+        val worker = launch(Dispatchers.IO) {
+            val r = post(
+                """{"jsonrpc":"2.0","id":41,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2"}}}""",
+                headers = headers,
+            )
+            responseBody.complete(r.body)
+        }
+        batchStarted.await()
+        assertEquals(200, send("DELETE", null, "secret-token", headers).code)
+        releaseFirstTap.complete(Unit)
+        val parsed = Json.parseToJsonElement(responseBody.await()) as JsonObject
+        worker.join()
+        val result = parsed["result"]!!.jsonObject
+        assertTrue(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Tap batch cancelled before point 2,2 after 1 of 2 taps were applied.",
+            result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        assertEquals(1, batchApplied)
     }
 
     @Test fun httpRejectsForeignOriginAndGet() {

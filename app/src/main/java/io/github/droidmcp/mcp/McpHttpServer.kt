@@ -54,7 +54,10 @@ class McpHttpServer(
                     }
                     delete {
                         if (guard(call)) {
-                            call.request.headers[SESSION_HEADER]?.let { sessions.remove(it) }
+                            call.request.headers[SESSION_HEADER]?.let {
+                                dispatcher.cancelClient(it)
+                                sessions.remove(it)
+                            }
                             call.respond(HttpStatusCode.OK)
                         }
                     }
@@ -114,7 +117,7 @@ class McpHttpServer(
             return
         }
 
-        val response = dispatcher.handleBody(body)
+        val response = dispatcher.handleBody(body, presentedSession)
         if (isInit && response != null) {
             call.response.header(SESSION_HEADER, sessions.create())
         }

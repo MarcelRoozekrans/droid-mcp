@@ -100,7 +100,9 @@ Runs each point as a short gesture in one call: repeated taps on one point, doub
 twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
 Like `tap`, each point asks the owner for confirmation when the element at that position has a sensitive
 label. A cancelled gesture or a denied confirmation names the point and how many taps were already
-applied, and the denial keeps its no-retry instruction.
+applied, and the denial keeps its no-retry instruction. A client `notifications/cancelled` for the
+request, or `DELETE /mcp` of its session, stops the batch before the next tap is dispatched: the error
+names the next point and how many taps were applied, and any tap already sent finishes.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.

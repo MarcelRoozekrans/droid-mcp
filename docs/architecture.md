@@ -50,11 +50,15 @@ skipped when the address and port are unchanged.
    use, and at most 64 are kept, so a long-running server doesn't accumulate them. A request with an
    unknown or expired session id gets 404, which tells the client to re-initialize (for example after the
    app restarts). Responses are plain `application/json`. Notifications get `202 Accepted`. `GET /mcp`
-   returns 405 because the server never pushes server-initiated messages.
+   returns 405 because the server never pushes server-initiated messages. `DELETE /mcp` cancels every
+   active or queued call of that session before removing it.
 2. **Dispatch** (`mcp/McpDispatcher.kt`). Pure Kotlin with no Android dependencies, so it's unit-tested on
    the JVM. It handles `initialize` (version negotiation from `2025-11-25` down to `2024-11-05`), `ping`,
    `tools/list` and `tools/call`, and returns empty lists for the resources and prompts methods. It also
-   accepts batches, for older clients.
+   accepts batches, for older clients. `notifications/cancelled` marks the matching active or queued call
+   cancelled immediately, without waiting for the call mutex; handlers observe `ToolCall.isCancelled`
+   between steps. A queued call that was cancelled returns an error before it starts, and a session
+   `DELETE` cancels all of its calls.
 3. **Serialization.** All `tools/call` executions go through a single `Mutex`. Phone input isn't
    concurrent anyway, and this is what makes confirmations safe: no other tool can run, and so tap
    *Allow*, while a prompt is waiting.

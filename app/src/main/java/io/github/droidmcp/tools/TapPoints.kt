@@ -32,6 +32,10 @@ internal fun parsePoints(spec: String): List<Pair<Int, Int>> {
 internal fun tapDeniedMessage(denial: String, x: Int, y: Int, applied: Int, total: Int): String =
     "$denial (Refused point $x,$y; $applied of $total taps were already applied and stay applied.)"
 
+/** Error message when a client cancels a batch before the next point is dispatched. */
+internal fun tapCancelledMessage(x: Int, y: Int, applied: Int, total: Int): String =
+    "Tap batch cancelled before point $x,$y after $applied of $total taps were applied."
+
 /** Rejects any point outside a screen of [width] x [height], before the first tap is dispatched. */
 internal fun validatePoints(points: List<Pair<Int, Int>>, width: Int, height: Int) {
     points.forEach { (x, y) ->

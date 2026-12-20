@@ -39,6 +39,12 @@ class ToolDef(
 
 /** Typed access to tool arguments; type mismatches become a [ToolError]. */
 class ToolCall(val name: String, val args: JsonObject) {
+    /** Set when the client cancels the request or ends its session while the call is active. */
+    @Volatile var isCancelled: Boolean = false
+        private set
+
+    internal fun cancel() { isCancelled = true }
+
     private fun prim(key: String): JsonPrimitive? {
         val v = args[key] ?: return null
         if (v is JsonNull) return null

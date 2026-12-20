@@ -223,6 +223,9 @@ class AndroidTools(private val app: App) {
             val start = SystemClock.uptimeMillis()
             var applied = 0
             for ((i, p) in points.withIndex()) {
+                if (c.isCancelled) {
+                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+                }
                 // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
                 Screen.nodeAt(svc, p.first, p.second)?.let { node ->
                     try {
@@ -230,6 +233,9 @@ class AndroidTools(private val app: App) {
                     } catch (e: ToolError) {
                         throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
                     }
+                }
+                if (c.isCancelled) {
+                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
                 }
                 if (!Actions.tapAt(svc, p.first, p.second)) {
                     throw ToolError(
@@ -239,7 +245,15 @@ class AndroidTools(private val app: App) {
                 applied++
                 if (i < points.lastIndex && interval > 0) delay(interval)
             }
-            if (waitMs > 0) delay(waitMs)
+            if (waitMs > 0) {
+                // Stop waiting for the screen as soon as the client cancels; every tap was already applied.
+                val until = SystemClock.uptimeMillis() + waitMs
+                while (!c.isCancelled) {
+                    val left = until - SystemClock.uptimeMillis()
+                    if (left <= 0) break
+                    delay(minOf(left, 100L))
+                }
+            }
             settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
         },
 
