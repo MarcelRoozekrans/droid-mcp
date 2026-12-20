@@ -132,7 +132,9 @@ class McpHttpServer(
             if (response == null) call.respond(HttpStatusCode.Accepted)
             else call.respondText(response.toString(), ContentType.Application.Json)
         } finally {
-            sessionState?.releaseLease()
+            if (sessionState != null && presentedSession != null) {
+                sessions.releaseLease(presentedSession, sessionState)
+            }
         }
     }
 

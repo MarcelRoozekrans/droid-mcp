@@ -15,7 +15,6 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
-import java.math.BigDecimal
 
 /** Normalizes a JSON-RPC request id for session admission and cancellation lookup: numerically
  * equivalent numbers (`1`, `1.0`, `1e0`) share a key, while string ids stay distinct from numbers. */
@@ -23,13 +22,83 @@ internal fun requestIdKey(id: JsonElement): String {
     if (id !is JsonPrimitive) return "j:" + id.toString()
     if (id.isString) return "s:" + id.content
     val raw = id.content
-    return try {
-        // toString() is compact scientific notation; toPlainString() would expand 1e100000000.
-        // Output stays proportional to the input, and equal numbers always share a key.
-        val number = BigDecimal(raw).stripTrailingZeros()
-        "n:" + if (number.signum() == 0) "0" else number.toString()
-    } catch (e: NumberFormatException) {
-        "r:" + raw
+    return canonicalNumberKey(raw) ?: ("r:" + raw)
+}
+
+/** Canonical decimal normalization without BigDecimal scale arithmetic: returns "n:0" for zero,
+ * else "n:<sign><digits>E<adjusted exponent>" with leading and trailing zeros stripped. Linear in
+ * the literal length, handles exponents up to Long range, and rejects (returns null) malformed or
+ * out-of-range values so the caller falls back to the raw literal. */
+private fun canonicalNumberKey(raw: String): String? {
+    var i = 0
+    val n = raw.length
+    if (n == 0) return null
+    var negative = false
+    if (raw[i] == '-' || raw[i] == '+') {
+        negative = raw[i] == '-'
+        i++
+    }
+    val digits = StringBuilder(n)
+    var fractionDigits = 0L
+    var inFraction = false
+    var sawDigit = false
+    while (i < n) {
+        val c = raw[i]
+        when {
+            c in '0'..'9' -> {
+                digits.append(c)
+                sawDigit = true
+                if (inFraction) fractionDigits++
+            }
+            c == '.' && !inFraction -> inFraction = true
+            c == 'e' || c == 'E' -> break
+            else -> return null
+        }
+        i++
+    }
+    if (!sawDigit) return null
+
+    var exponent = 0L
+    if (i < n) {
+        i++ // skip e/E
+        if (i >= n) return null
+        var expNegative = false
+        if (raw[i] == '+' || raw[i] == '-') {
+            expNegative = raw[i] == '-'
+            i++
+        }
+        if (i >= n) return null
+        var any = false
+        while (i < n) {
+            val c = raw[i]
+            if (c !in '0'..'9') return null
+            val digit = c - '0'
+            if (exponent > (Long.MAX_VALUE - digit) / 10) return null
+            exponent = exponent * 10 + digit
+            any = true
+            i++
+        }
+        if (!any) return null
+        if (expNegative) exponent = -exponent
+    }
+
+    var start = 0
+    while (start < digits.length && digits[start] == '0') start++
+    if (start == digits.length) return "n:0"
+    var end = digits.length
+    while (end > start && digits[end - 1] == '0') end--
+    val trailingZeros = (digits.length - end).toLong()
+    val adjusted = try {
+        Math.addExact(Math.subtractExact(exponent, fractionDigits), trailingZeros)
+    } catch (e: ArithmeticException) {
+        return null
+    }
+    return buildString(end - start + 24) {
+        append("n:")
+        if (negative) append('-')
+        append(digits, start, end)
+        append('E')
+        append(adjusted)
     }
 }
 

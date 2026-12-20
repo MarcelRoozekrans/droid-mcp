@@ -336,8 +336,36 @@ class McpTest {
         val longA = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567890")
         val longB = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567891")
         assertFalse(requestIdKey(longA) == requestIdKey(longB))
-        val longEquiv = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567890.0")
-        assertEquals(requestIdKey(longA), requestIdKey(longEquiv))
+        // Number parser/overflow safety: scale-boundary literals must not throw or abort a batch.
+        assertEquals(requestIdKey(Json.parseToJsonElement("1000e2147483646")), requestIdKey(Json.parseToJsonElement("1e2147483649")))
+        assertEquals("n:1E5", requestIdKey(Json.parseToJsonElement("100000")))
+        assertEquals("n:1E0", requestIdKey(Json.parseToJsonElement("1.0")))
+        assertEquals("n:0", requestIdKey(Json.parseToJsonElement("-0.0")))
+    }
+
+    @Test fun overflowingExponentIdsCancelAcrossSpellingsAndInsideABatch() = runBlocking {
+        val session = SessionState()
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":1e2147483649,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, session) }
+        batchStarted.await()
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1000e2147483646}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertTrue(result["isError"]!!.jsonPrimitive.boolean)
+
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1000e2147483646}},{"jsonrpc":"2.0","id":88,"method":"tools/call","params":{"name":"echo","arguments":{"text":"z"}}}]""",
+        )
+        val answers = dispatcher.handleBody(batch, session) as JsonArray
+        assertEquals(1, answers.size)
+        assertFalse(answers[0].jsonObject["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
     }
 
     @Test fun aBatchCancelAfterItsOwnCallStopsItBeforeItStarts() = runBlocking {

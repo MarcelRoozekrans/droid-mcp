@@ -5,9 +5,14 @@ import android.content.Context
 import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolCancelledException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withTimeout
 import kotlinx.serialization.json.JsonObject
 import org.junit.Assert.assertFalse
@@ -71,21 +76,19 @@ class ConfirmationManagerTest {
         }
     }
 
-    @Test fun anAllowedConfirmationIsVoidedIfTheCallWasCancelled() = runBlocking {
-        supervisorScope {
-            val confirm = ConfirmationManager(ctx)
-            val call = ToolCall("tap", JsonObject(emptyMap()))
-            val answer = async(Dispatchers.Default) { confirm.request("Allow?", "detail", timeoutMs = 5_000, call = call) }
-            try {
-                val id = postedNotificationId()
-                confirm.resolve(id, true)
-                call.cancel()
-                val failure = runCatching { withTimeout(2_000) { answer.await() } }.exceptionOrNull()
-                assertTrue("expected cancellation, got $failure", failure is ToolCancelledException)
-            } finally {
-                answer.cancel()
-            }
-        }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test fun anAllowedConfirmationIsVoidedIfTheCallWasCancelled() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val confirm = ConfirmationManager(ctx)
+        val call = ToolCall("tap", JsonObject(emptyMap()))
+        val answer = async(dispatcher) { runCatching { confirm.request("Allow?", "detail", timeoutMs = 5_000, call = call) } }
+        runCurrent()
+        val id = shadowOf(nm).activeNotifications.single().id
+        confirm.resolve(id, true)
+        call.cancel()
+        advanceUntilIdle()
+        val failure = answer.await().exceptionOrNull()
+        assertTrue("expected cancellation, got $failure", failure is ToolCancelledException)
     }
 
     @Test fun aCompletedDenialIsNotReplacedByALaterCancellation() = runBlocking {

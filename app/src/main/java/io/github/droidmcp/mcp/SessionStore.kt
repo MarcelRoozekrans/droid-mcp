@@ -71,6 +71,15 @@ class SessionStore(
         return entry.state
     }
 
+    /** Releases a lease acquired with [acquireLease] and refreshes the session's last-used time,
+     * so a long request does not leave a just-used session looking expired or least recent. */
+    @Synchronized
+    fun releaseLease(id: String, state: SessionState) {
+        val entry = seen[id]
+        if (entry != null && entry.state === state) entry.lastUsed = clock()
+        state.releaseLease()
+    }
+
     /** The state of a live [id], sliding its expiry; null when the id is unknown or expired idle. */
     @Synchronized
     fun acquire(id: String): SessionState? {

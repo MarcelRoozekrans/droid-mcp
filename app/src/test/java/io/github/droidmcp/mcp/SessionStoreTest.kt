@@ -101,6 +101,16 @@ class SessionStoreTest {
         assertFalse(call.isCancelled)
     }
 
+    @Test fun releasingALeaseRefreshesLastUsed() {
+        val s = store(ttlMs = 1000, max = 2)
+        val a = s.create() // now = 0
+        val stateA = s.acquireLease(a)!!
+        now = 600
+        s.releaseLease(a, stateA) // lastUsed becomes 600
+        now = 1200 // 1200ms after creation, but only 600ms after the lease ended
+        assertTrue(s.touch(a))
+    }
+
     @Test fun tryCreateReturnsNullWhenEverySessionIsBusy() {
         val s = store(max = 1)
         val a = s.create()
