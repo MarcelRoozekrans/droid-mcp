@@ -236,7 +236,7 @@ class McpDispatcher(
         val tool = tools().firstOrNull { it.name == name }
             ?: return error(id, INVALID_PARAMS, "Unknown tool: $name")
         val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-        val call = preAdmitted ?: ToolCall(name, args)
+        val call = preAdmitted ?: ToolCall(name, args, session?.key)
         val requestId = requestIdKey(id)
         if (preAdmitted == null && session != null) {
             when (session.admit(requestId, call)) {
@@ -300,7 +300,7 @@ class McpDispatcher(
                     val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
                     if (tools().none { it.name == name }) continue
                     val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-                    val call = ToolCall(name, args)
+                    val call = ToolCall(name, args, session.key)
                     val key = requestIdKey(id)
                     when (session.admit(key, call)) {
                         SessionState.Admission.Accepted -> {
