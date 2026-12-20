@@ -99,12 +99,19 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
 twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
 Like `tap`, each point asks the owner for confirmation when the element at that position has a sensitive
-label. A cancelled gesture or a denied confirmation names the point and how many taps were already
-applied, and the denial keeps its no-retry instruction. A client `notifications/cancelled` for the
-request, or `DELETE /mcp` of its session, stops the batch before the next tap is dispatched: the error
-names the next point and how many taps were applied, and any tap already sent finishes. Gesture
-submission is ordered against cancellation, so a tap is either already sent (and counted) or not
-dispatched. A pending confirmation prompt for a cancelled tap is dismissed right away.
+label. A denied confirmation names the point and how many taps were already applied, and keeps its
+no-retry instruction. A gesture Android cancels returns a gesture-cancelled error with the point and the
+number of completed taps; a submitted but Android-cancelled tap is not counted in `applied`.
+
+`notifications/cancelled` stops the remaining taps only when the call has an MCP session; sessionless
+calls cannot be cancelled by a notification. For a session-backed call, cancellation stops the batch
+before the next tap is dispatched and the error names the next point and how many completed taps were
+applied. A queued call cancelled before it starts returns `Request cancelled before it started` without a
+point or count; cancellation after the last tap can return success. `DELETE /mcp` cancels every active or
+queued call of that session the same way. Gesture submission is ordered against cancellation, so a
+cancelled call never dispatches another tap; a tap already submitted either completes and is counted or
+is cancelled by Android and is not counted. A pending confirmation prompt for a cancelled tap is
+dismissed right away, and an allowed confirmation is not accepted if the call was cancelled.
 
 ### `long_press`
 Takes the same `ref` or `x`/`y`, plus `duration_ms` (default 800, range 300–5000) for coordinate presses.

@@ -2,6 +2,7 @@ package io.github.droidmcp.server
 
 import io.github.droidmcp.App
 import io.github.droidmcp.mcp.ToolCall
+import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolDef
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.mcp.ToolGate
@@ -16,6 +17,7 @@ class AndroidGate(private val app: App) : ToolGate {
             if (!app.confirm.request("Allow ${tool.title}?", detail.ifBlank { tool.name }, call = call)) {
                 return DENIED
             }
+            if (call.isCancelled) throw ToolCancelledException()
         }
         return null
     }
@@ -45,12 +47,14 @@ class Guard(private val app: App) {
             call = call,
         )
         if (!ok) throw ToolError(AndroidGate.DENIED)
+        if (call?.isCancelled == true) throw ToolCancelledException()
     }
 
     suspend fun confirm(title: String, detail: String, call: ToolCall? = null) {
         if (!app.prefs.confirmSensitive) return
         val ok = app.confirm.request(title, detail, call = call)
         if (!ok) throw ToolError(AndroidGate.DENIED)
+        if (call?.isCancelled == true) throw ToolCancelledException()
     }
 }
 

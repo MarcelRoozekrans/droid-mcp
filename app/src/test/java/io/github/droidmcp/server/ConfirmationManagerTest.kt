@@ -71,6 +71,23 @@ class ConfirmationManagerTest {
         }
     }
 
+    @Test fun anAllowedConfirmationIsVoidedIfTheCallWasCancelled() = runBlocking {
+        supervisorScope {
+            val confirm = ConfirmationManager(ctx)
+            val call = ToolCall("tap", JsonObject(emptyMap()))
+            val answer = async(Dispatchers.Default) { confirm.request("Allow?", "detail", timeoutMs = 5_000, call = call) }
+            try {
+                val id = postedNotificationId()
+                confirm.resolve(id, true)
+                call.cancel()
+                val failure = runCatching { withTimeout(2_000) { answer.await() } }.exceptionOrNull()
+                assertTrue("expected cancellation, got $failure", failure is ToolCancelledException)
+            } finally {
+                answer.cancel()
+            }
+        }
+    }
+
     @Test fun aCompletedDenialIsNotReplacedByALaterCancellation() = runBlocking {
         val confirm = ConfirmationManager(ctx)
         val call = ToolCall("tap", JsonObject(emptyMap()))

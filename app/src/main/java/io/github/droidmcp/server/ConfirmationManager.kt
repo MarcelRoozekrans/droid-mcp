@@ -69,12 +69,21 @@ class ConfirmationManager(private val ctx: Context) {
                     result = answer.await()
                     break
                 }
-                if (call?.isCancelled == true) throw ToolCancelledException()
+                if (call?.isCancelled == true) {
+                    if (answer.isCompleted) {
+                        result = answer.await()
+                        break
+                    }
+                    throw ToolCancelledException()
+                }
                 val remainingMs = (deadline - System.nanoTime()) / 1_000_000
                 if (remainingMs <= 0) break
                 result = withTimeoutOrNull(minOf(remainingMs, CANCEL_POLL_MS)) { answer.await() }
             }
-            result ?: false
+            val allowed = result ?: false
+            // An Allow that races with a cancellation must not let the action start.
+            if (allowed && call?.isCancelled == true) throw ToolCancelledException()
+            allowed
         } finally {
             pending.remove(id)
             nm.cancel(id)
