@@ -341,6 +341,15 @@ class McpTest {
         assertEquals("n:1E5", requestIdKey(Json.parseToJsonElement("100000")))
         assertEquals("n:1E0", requestIdKey(Json.parseToJsonElement("1.0")))
         assertEquals("n:0", requestIdKey(Json.parseToJsonElement("-0.0")))
+        assertEquals(
+            requestIdKey(Json.parseToJsonElement("1e-9223372036854775808")),
+            requestIdKey(Json.parseToJsonElement("0.1e-9223372036854775807")),
+        )
+        assertEquals("n:0", requestIdKey(Json.parseToJsonElement("0e9223372036854775808")))
+        assertEquals(
+            requestIdKey(Json.parseToJsonElement("1.00e-9223372036854775807")),
+            requestIdKey(Json.parseToJsonElement("1e-9223372036854775807")),
+        )
     }
 
     @Test fun overflowingExponentIdsCancelAcrossSpellingsAndInsideABatch() = runBlocking {

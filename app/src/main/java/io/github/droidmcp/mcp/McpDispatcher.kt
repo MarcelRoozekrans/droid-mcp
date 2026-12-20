@@ -15,6 +15,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.math.BigInteger
 
 /** Normalizes a JSON-RPC request id for session admission and cancellation lookup: numerically
  * equivalent numbers (`1`, `1.0`, `1e0`) share a key, while string ids stay distinct from numbers. */
@@ -25,10 +26,10 @@ internal fun requestIdKey(id: JsonElement): String {
     return canonicalNumberKey(raw) ?: ("r:" + raw)
 }
 
-/** Canonical decimal normalization without BigDecimal scale arithmetic: returns "n:0" for zero,
- * else "n:<sign><digits>E<adjusted exponent>" with leading and trailing zeros stripped. Linear in
- * the literal length, handles exponents up to Long range, and rejects (returns null) malformed or
- * out-of-range values so the caller falls back to the raw literal. */
+/** Canonical decimal normalization: returns "n:0" for zero, else
+ * "n:<sign><digits>E<adjusted exponent>" with leading and trailing zeros stripped. Linear in the
+ * literal length; the exponent uses BigInteger so Long.MIN_VALUE and larger magnitudes normalize
+ * exactly. Malformed values return null so the caller falls back to the raw literal. */
 private fun canonicalNumberKey(raw: String): String? {
     var i = 0
     val n = raw.length
@@ -58,42 +59,40 @@ private fun canonicalNumberKey(raw: String): String? {
     }
     if (!sawDigit) return null
 
-    var exponent = 0L
+    var expNegative = false
+    val expDigits = StringBuilder()
     if (i < n) {
         i++ // skip e/E
         if (i >= n) return null
-        var expNegative = false
         if (raw[i] == '+' || raw[i] == '-') {
             expNegative = raw[i] == '-'
             i++
         }
         if (i >= n) return null
-        var any = false
         while (i < n) {
             val c = raw[i]
             if (c !in '0'..'9') return null
-            val digit = c - '0'
-            if (exponent > (Long.MAX_VALUE - digit) / 10) return null
-            exponent = exponent * 10 + digit
-            any = true
+            expDigits.append(c)
             i++
         }
-        if (!any) return null
-        if (expNegative) exponent = -exponent
     }
 
+    // Zero is zero regardless of exponent magnitude; validate the whole literal above first.
     var start = 0
     while (start < digits.length && digits[start] == '0') start++
     if (start == digits.length) return "n:0"
     var end = digits.length
     while (end > start && digits[end - 1] == '0') end--
     val trailingZeros = (digits.length - end).toLong()
-    val adjusted = try {
-        Math.addExact(Math.subtractExact(exponent, fractionDigits), trailingZeros)
-    } catch (e: ArithmeticException) {
-        return null
+    val exponent = if (expDigits.isEmpty()) {
+        BigInteger.ZERO
+    } else {
+        BigInteger(expDigits.toString()).let { if (expNegative) it.negate() else it }
     }
-    return buildString(end - start + 24) {
+    // Combine the fraction and trailing-zero shifts before touching the exponent, so no
+    // intermediate overflow occurs at the Long boundary.
+    val adjusted = exponent.add(BigInteger.valueOf(trailingZeros - fractionDigits))
+    return buildString(end - start + 28) {
         append("n:")
         if (negative) append('-')
         append(digits, start, end)
