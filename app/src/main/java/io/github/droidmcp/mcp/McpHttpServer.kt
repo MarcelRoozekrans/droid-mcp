@@ -54,6 +54,7 @@ class McpHttpServer(
                     }
                     delete {
                         if (guard(call)) {
+                            // Removing the session closes its state, which cancels its active calls.
                             call.request.headers[SESSION_HEADER]?.let { sessions.remove(it) }
                             call.respond(HttpStatusCode.OK)
                         }
@@ -108,18 +109,33 @@ class McpHttpServer(
 
         val isInit = dispatcher.isInitialize(body)
         val presentedSession = call.request.headers[SESSION_HEADER]
-        if (!isInit && presentedSession != null && !sessions.touch(presentedSession)) {
-            // Unknown/expired session (e.g. the app restarted): client must re-initialize.
-            call.respondText("Session not found", status = HttpStatusCode.NotFound)
-            return
+        var sessionState: SessionState? = null
+        if (!isInit && presentedSession != null) {
+            sessionState = sessions.acquireLease(presentedSession)
+            if (sessionState == null) {
+                // Unknown/expired session (e.g. the app restarted): client must re-initialize.
+                call.respondText("Session not found", status = HttpStatusCode.NotFound)
+                return
+            }
         }
 
-        val response = dispatcher.handleBody(body)
-        if (isInit && response != null) {
-            call.response.header(SESSION_HEADER, sessions.create())
+        try {
+            val response = dispatcher.handleBody(body, sessionState)
+            if (isInit && response != null) {
+                val newSession = sessions.tryCreate()
+                if (newSession == null) {
+                    call.respondText("Too many active sessions; retry later", status = HttpStatusCode.ServiceUnavailable)
+                    return
+                }
+                call.response.header(SESSION_HEADER, newSession)
+            }
+            if (response == null) call.respond(HttpStatusCode.Accepted)
+            else call.respondText(response.toString(), ContentType.Application.Json)
+        } finally {
+            if (sessionState != null && presentedSession != null) {
+                sessions.releaseLease(presentedSession, sessionState)
+            }
         }
-        if (response == null) call.respond(HttpStatusCode.Accepted)
-        else call.respondText(response.toString(), ContentType.Application.Json)
     }
 
     companion object {

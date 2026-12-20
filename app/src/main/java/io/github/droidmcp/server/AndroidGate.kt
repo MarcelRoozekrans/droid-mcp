@@ -2,6 +2,7 @@ package io.github.droidmcp.server
 
 import io.github.droidmcp.App
 import io.github.droidmcp.mcp.ToolCall
+import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolDef
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.mcp.ToolGate
@@ -13,9 +14,10 @@ class AndroidGate(private val app: App) : ToolGate {
     override suspend fun authorize(tool: ToolDef, call: ToolCall): String? {
         if (tool.sensitive && app.prefs.confirmSensitive) {
             val detail = call.args.entries.joinToString("\n") { (k, v) -> "$k: ${v.toString().take(300)}" }
-            if (!app.confirm.request("Allow ${tool.title}?", detail.ifBlank { tool.name })) {
+            if (!app.confirm.request("Allow ${tool.title}?", detail.ifBlank { tool.name }, call = call)) {
                 return DENIED
             }
+            if (call.isCancelled) throw ToolCancelledException()
         }
         return null
     }
@@ -33,20 +35,26 @@ class AndroidGate(private val app: App) : ToolGate {
 
 /** Per-target confirmation for taps on elements like "Send" or "Betalen". */
 class Guard(private val app: App) {
-    suspend fun confirmIfSensitive(action: String, label: String?, where: String?) {
+    /** Returns normally when allowed or not needed; throws [ToolCancelledException] if [call] was
+     * cancelled while asking, and the denial [ToolError] when the owner refused. */
+    suspend fun confirmIfSensitive(action: String, label: String?, where: String?, call: ToolCall? = null) {
         val prefs = app.prefs
         val target = label?.takeIf { it.isNotBlank() } ?: return
         if (!prefs.confirmSensitive || !isSensitiveLabel(target, prefs.sensitiveRegex())) return
         val ok = app.confirm.request(
             "Allow: $action “${target.take(60)}”?",
             "Requested by the MCP client${where?.let { " in $it" } ?: ""}.",
+            call = call,
         )
         if (!ok) throw ToolError(AndroidGate.DENIED)
+        if (call?.isCancelled == true) throw ToolCancelledException()
     }
 
-    suspend fun confirm(title: String, detail: String) {
+    suspend fun confirm(title: String, detail: String, call: ToolCall? = null) {
         if (!app.prefs.confirmSensitive) return
-        if (!app.confirm.request(title, detail)) throw ToolError(AndroidGate.DENIED)
+        val ok = app.confirm.request(title, detail, call = call)
+        if (!ok) throw ToolError(AndroidGate.DENIED)
+        if (call?.isCancelled == true) throw ToolCancelledException()
     }
 }
 

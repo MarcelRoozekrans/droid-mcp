@@ -8,6 +8,8 @@ import android.hardware.display.DisplayManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import io.github.droidmcp.mcp.ToolCall
+import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolError
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
@@ -71,12 +73,19 @@ class PilotService : AccessibilityService() {
         }
     }
 
-    suspend fun gesture(g: GestureDescription): Boolean = suspendCancellableCoroutine { c ->
-        val ok = dispatchGesture(g, object : GestureResultCallback() {
+    suspend fun gesture(g: GestureDescription, call: ToolCall? = null): Boolean = suspendCancellableCoroutine { c ->
+        val callback = object : GestureResultCallback() {
             override fun onCompleted(d: GestureDescription?) { if (c.isActive) c.resume(true) }
             override fun onCancelled(d: GestureDescription?) { if (c.isActive) c.resume(false) }
-        }, null)
-        if (!ok && c.isActive) c.resume(false)
+        }
+        // Submission is ordered against `cancel()`: when the call is cancelled first, no gesture is
+        // dispatched; when dispatchGesture runs first, the tap counts as already sent.
+        val dispatched = if (call == null) dispatchGesture(g, callback, null)
+        else call.ifActive { dispatchGesture(g, callback, null) }
+        when {
+            dispatched == null -> if (c.isActive) c.resumeWithException(ToolCancelledException())
+            !dispatched && c.isActive -> c.resume(false)
+        }
     }
 
     suspend fun screenshot(): Bitmap {

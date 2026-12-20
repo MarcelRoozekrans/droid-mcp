@@ -8,6 +8,8 @@ import android.content.Context
 import android.content.Intent
 import io.github.droidmcp.App
 import io.github.droidmcp.R
+import io.github.droidmcp.mcp.ToolCall
+import io.github.droidmcp.mcp.ToolCancelledException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.ConcurrentHashMap
@@ -25,8 +27,11 @@ class ConfirmationManager(private val ctx: Context) {
     private val ids = AtomicInteger(1000)
     private val nm = ctx.getSystemService(NotificationManager::class.java)
 
-    suspend fun request(title: String, detail: String, timeoutMs: Long = 60_000): Boolean {
+    suspend fun request(
+        title: String, detail: String, timeoutMs: Long = 60_000, call: ToolCall? = null,
+    ): Boolean {
         if (!nm.areNotificationsEnabled()) return false
+        if (call?.isCancelled == true) throw ToolCancelledException()
         val id = ids.incrementAndGet()
         val answer = CompletableDeferred<Boolean>()
         pending[id] = answer
@@ -55,11 +60,38 @@ class ConfirmationManager(private val ctx: Context) {
         nm.notify(id, n)
 
         return try {
-            withTimeoutOrNull(timeoutMs) { answer.await() } ?: false
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000
+            var result: Boolean? = null
+            while (result == null) {
+                // A completed answer takes precedence over a cancellation racing with it, so an
+                // owner's denial keeps its no-retry text. Cancellation is thrown, not inferred later.
+                if (answer.isCompleted) {
+                    result = answer.await()
+                    break
+                }
+                if (call?.isCancelled == true) {
+                    if (answer.isCompleted) {
+                        result = answer.await()
+                        break
+                    }
+                    throw ToolCancelledException()
+                }
+                val remainingMs = (deadline - System.nanoTime()) / 1_000_000
+                if (remainingMs <= 0) break
+                result = withTimeoutOrNull(minOf(remainingMs, CANCEL_POLL_MS)) { answer.await() }
+            }
+            val allowed = result ?: false
+            // An Allow that races with a cancellation must not let the action start.
+            if (allowed && call?.isCancelled == true) throw ToolCancelledException()
+            allowed
         } finally {
             pending.remove(id)
             nm.cancel(id)
         }
+    }
+
+    private companion object {
+        const val CANCEL_POLL_MS = 100L
     }
 
     fun resolve(id: Int, allow: Boolean) {

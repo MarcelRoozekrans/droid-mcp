@@ -22,6 +22,8 @@ import io.github.droidmcp.a11y.NotifListener
 import io.github.droidmcp.a11y.PilotService
 import io.github.droidmcp.a11y.Screen
 import io.github.droidmcp.mcp.Schema
+import io.github.droidmcp.mcp.ToolCall
+import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolDef
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.mcp.ToolResult
@@ -186,12 +188,12 @@ class AndroidTools(private val app: App) {
             val ref = c.string("ref")
             if (ref != null) {
                 val node = Screen.resolve(ref)
-                guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()), c)
                 val how = Actions.click(svc, node)
                 settled(svc, "Tapped $ref ($how)")
             } else {
                 val x = c.requireInt("x"); val y = c.requireInt("y")
-                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("tap", Screen.labelOf(it), appLabel(it.packageName?.toString())) }
+                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("tap", Screen.labelOf(it), appLabel(it.packageName?.toString()), c) }
                 if (!Actions.tapAt(svc, x, y)) throw ToolError("Tap gesture was cancelled")
                 settled(svc, "Tapped at $x,$y")
             }
@@ -223,15 +225,26 @@ class AndroidTools(private val app: App) {
             val start = SystemClock.uptimeMillis()
             var applied = 0
             for ((i, p) in points.withIndex()) {
+                if (c.isCancelled) {
+                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+                }
                 // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
                 Screen.nodeAt(svc, p.first, p.second)?.let { node ->
                     try {
-                        guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                        guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()), c)
+                    } catch (e: ToolCancelledException) {
+                        throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
                     } catch (e: ToolError) {
                         throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
                     }
                 }
-                if (!Actions.tapAt(svc, p.first, p.second)) {
+                val delivered = try {
+                    // Submission is ordered against cancel in PilotService.gesture.
+                    Actions.tapAt(svc, p.first, p.second, call = c)
+                } catch (e: ToolCancelledException) {
+                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+                }
+                if (!delivered) {
                     throw ToolError(
                         "Tap gesture was cancelled at point ${p.first},${p.second} after $applied of ${points.size} taps",
                     )
@@ -239,7 +252,15 @@ class AndroidTools(private val app: App) {
                 applied++
                 if (i < points.lastIndex && interval > 0) delay(interval)
             }
-            if (waitMs > 0) delay(waitMs)
+            if (waitMs > 0) {
+                // Stop waiting for the screen as soon as the client cancels; every tap was already applied.
+                val until = SystemClock.uptimeMillis() + waitMs
+                while (!c.isCancelled) {
+                    val left = until - SystemClock.uptimeMillis()
+                    if (left <= 0) break
+                    delay(minOf(left, 100L))
+                }
+            }
             settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
         },
 
@@ -258,13 +279,13 @@ class AndroidTools(private val app: App) {
             val ref = c.string("ref")
             if (ref != null) {
                 val node = Screen.resolve(ref)
-                guard.confirmIfSensitive("long-press", Screen.labelOf(node), appLabel(node.packageName?.toString()))
+                guard.confirmIfSensitive("long-press", Screen.labelOf(node), appLabel(node.packageName?.toString()), c)
                 val how = Actions.click(svc, node, long = true)
                 settled(svc, "Long-pressed $ref ($how)")
             } else {
                 val x = c.requireInt("x"); val y = c.requireInt("y")
-                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("long-press", Screen.labelOf(it), appLabel(it.packageName?.toString())) }
-                if (!Actions.tapAt(svc, x, y, (c.int("duration_ms") ?: 800).toLong().coerceIn(300, 5000))) {
+                Screen.nodeAt(svc, x, y)?.let { guard.confirmIfSensitive("long-press", Screen.labelOf(it), appLabel(it.packageName?.toString()), c) }
+                if (!Actions.tapAt(svc, x, y, (c.int("duration_ms") ?: 800).toLong().coerceIn(300, 5000), c)) {
                     throw ToolError("Gesture was cancelled")
                 }
                 settled(svc, "Long-pressed at $x,$y")
@@ -424,7 +445,7 @@ class AndroidTools(private val app: App) {
             when (urlDecision(uri.scheme)) {
                 UrlDecision.NO_SCHEME -> throw ToolError("URL needs a scheme, e.g. https://")
                 UrlDecision.BLOCK -> throw ToolError("Scheme '${uri.scheme?.lowercase()}:' is not allowed")
-                UrlDecision.CONFIRM -> guard.confirm("Allow opening ${uri.scheme?.lowercase()} link?", uri.toString())
+                UrlDecision.CONFIRM -> guard.confirm("Allow opening ${uri.scheme?.lowercase()} link?", uri.toString(), c)
                 UrlDecision.ALLOW -> Unit
             }
             try {
@@ -500,7 +521,7 @@ class AndroidTools(private val app: App) {
                 listOf(appLabel(sbn.packageName).orEmpty(), title, body.take(120)).filter { it.isNotBlank() }
                     .joinToString(" — ")
             }
-            guard.confirm("Dismiss a notification?", detail)
+            guard.confirm("Dismiss a notification?", detail, c)
             l.cancelNotification(key)
             ToolResult.text("Dismissed")
         },

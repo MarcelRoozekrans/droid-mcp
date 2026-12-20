@@ -6,6 +6,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.view.accessibility.AccessibilityNodeInfo
 import android.view.accessibility.AccessibilityNodeInfo.AccessibilityAction
+import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolError
 import io.github.droidmcp.shizuku.ShizukuShell
 
@@ -29,10 +30,13 @@ object Actions {
         return "gesture at ${b.centerX()},${b.centerY()}"
     }
 
-    suspend fun tapAt(svc: PilotService, x: Int, y: Int, durationMs: Long = 60): Boolean {
+    suspend fun tapAt(svc: PilotService, x: Int, y: Int, durationMs: Long = 60, call: ToolCall? = null): Boolean {
         checkOnScreen(svc, x, y)
         val p = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
-        return svc.gesture(GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, durationMs)).build())
+        return svc.gesture(
+            GestureDescription.Builder().addStroke(GestureDescription.StrokeDescription(p, 0, durationMs)).build(),
+            call,
+        )
     }
 
     suspend fun swipe(svc: PilotService, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Long): Boolean {
