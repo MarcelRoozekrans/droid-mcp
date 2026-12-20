@@ -13,6 +13,7 @@ class SessionState {
 
     private val lock = Any()
     private var closed = false
+    private var leases = 0
     private val active = HashMap<String, ToolCall>()
 
     /** Registers [call] under [requestId]; refuses duplicates and calls after [close]. */
@@ -41,12 +42,25 @@ class SessionState {
     /** True while any call admitted under this session is running or queued. */
     fun hasActiveCalls(): Boolean = synchronized(lock) { active.isNotEmpty() }
 
-    /** Closes the session only when it has no active or queued calls, atomically with admission.
-     * Returns false when busy, leaving the session open; DELETE still uses the unconditional [close]. */
+    /** Closes the session only when it has no active or queued calls and no HTTP request is
+     * holding a lease, atomically with admission. Returns false when busy, leaving the session
+     * open; DELETE still uses the unconditional [close]. */
     fun closeIfIdle(): Boolean = synchronized(lock) {
-        if (active.isNotEmpty()) return false
+        if (active.isNotEmpty() || leases > 0) return false
         closed = true
         return true
+    }
+
+    /** Holds a lease for a validated HTTP request so eviction/expiry cannot close the session
+     * before the request's calls are admitted. Returns false when the session is already closed. */
+    fun retain(): Boolean = synchronized(lock) {
+        if (closed) return false
+        leases++
+        return true
+    }
+
+    fun releaseLease() {
+        synchronized(lock) { if (leases > 0) leases-- }
     }
 
     fun close() {

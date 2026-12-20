@@ -53,8 +53,9 @@ skipped when the address and port are unchanged.
    returns 405 because the server never pushes server-initiated messages. Each session owns a
    `SessionState`; `DELETE /mcp` removes the session and closes that state, which cancels its active
    calls and refuses calls already admitted but not yet started. Expiry and capacity eviction close
-   only idle sessions atomically with admission, and when all 64 sessions are busy a new `initialize`
-   gets 503 so the cap is never exceeded.
+   only idle sessions atomically with admission, and a validated POST holds a session lease until
+   its body finishes so eviction cannot invalidate it mid-request; when all 64 sessions are busy a
+   new `initialize` gets 503 so the cap is never exceeded.
 2. **Dispatch** (`mcp/McpDispatcher.kt`). Pure Kotlin with no Android dependencies, so it's unit-tested on
    the JVM. It handles `initialize` (version negotiation from `2025-11-25` down to `2024-11-05`), `ping`,
    `tools/list` and `tools/call`, and returns empty lists for the resources and prompts methods. It also
@@ -64,8 +65,11 @@ skipped when the address and port are unchanged.
    starts. Sessionless calls have no cancellation identity, so a cancellation notification without a
    session is ignored; duplicate in-flight request ids in one session are rejected after numeric
    normalization (`1`, `1.0` and `1e0` share a key; string ids stay distinct). Batch tool calls are
-   admitted up front, so a cancellation from another request reaches a member queued behind an
-   earlier one, and the batch's own cancellation notifications are applied before it waits.
+   admitted up front, in the batch's own order, so a cancellation after its call in the same body
+   stops it before it starts, a cancellation before its call is a no-op, and a cancellation from
+   another request reaches a member queued behind an earlier one. Pass 2 of the batch skips id-less
+   messages that carry a method because pass 1 already applied them; invalid id-less messages still
+   get their error response.
 3. **Serialization.** All `tools/call` executions go through a single `Mutex`. Phone input isn't
    concurrent anyway, and this is what makes confirmations safe: no other tool can run, and so tap
    *Allow*, while a prompt is waiting.

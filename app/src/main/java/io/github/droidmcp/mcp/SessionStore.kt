@@ -53,6 +53,24 @@ class SessionStore(
         return UUID.randomUUID().toString().also { seen[it] = Entry(SessionState(), now) }
     }
 
+    /** The state of a live [id] under a request lease, sliding its expiry; null when the id is
+     * unknown, expired idle or already closed. Release the lease with [SessionState.releaseLease]. */
+    @Synchronized
+    fun acquireLease(id: String): SessionState? {
+        val now = clock()
+        val entry = seen[id] ?: return null
+        if (now - entry.lastUsed > ttlMs && entry.state.closeIfIdle()) {
+            seen.remove(id, entry)
+            return null
+        }
+        if (!entry.state.retain()) {
+            seen.remove(id, entry)
+            return null
+        }
+        entry.lastUsed = now
+        return entry.state
+    }
+
     /** The state of a live [id], sliding its expiry; null when the id is unknown or expired idle. */
     @Synchronized
     fun acquire(id: String): SessionState? {

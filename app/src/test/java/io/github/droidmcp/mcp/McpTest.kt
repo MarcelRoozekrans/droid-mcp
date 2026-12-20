@@ -333,6 +333,50 @@ class McpTest {
         assertEquals(requestIdKey(Json.parseToJsonElement("100000")), requestIdKey(Json.parseToJsonElement("1e5")))
         assertEquals(requestIdKey(Json.parseToJsonElement("1")), requestIdKey(Json.parseToJsonElement("1.0")))
         assertFalse(requestIdKey(Json.parseToJsonElement("1")) == requestIdKey(Json.parseToJsonElement("\"1\"")))
+        val longA = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567890")
+        val longB = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567891")
+        assertFalse(requestIdKey(longA) == requestIdKey(longB))
+        val longEquiv = Json.parseToJsonElement("1234567890123456789012345678901234567890123456789012345678901234567890.0")
+        assertEquals(requestIdKey(longA), requestIdKey(longEquiv))
+    }
+
+    @Test fun aBatchCancelAfterItsOwnCallStopsItBeforeItStarts() = runBlocking {
+        val session = SessionState()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","id":85,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2"}}},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":85}}]""",
+        )
+        val answers = dispatcher.handleBody(batch, session) as JsonArray
+        assertEquals(1, answers.size)
+        val result = answers[0].jsonObject["result"]!!.jsonObject
+        assertTrue(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Request cancelled before it started",
+            result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        assertEquals(0, batchApplied)
+    }
+
+    @Test fun aBatchCancelBeforeItsOwnCallLeavesTheCallRunning() = runBlocking {
+        val session = SessionState()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":86}},{"jsonrpc":"2.0","id":86,"method":"tools/call","params":{"name":"echo","arguments":{"text":"x"}}}]""",
+        )
+        val answers = dispatcher.handleBody(batch, session) as JsonArray
+        assertEquals(1, answers.size)
+        val result = answers[0].jsonObject["result"]!!.jsonObject
+        assertFalse(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals("echo: x", result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
+    }
+
+    @Test fun anIdlessMessageWithoutMethodStillGetsAnErrorInABatch() = runBlocking {
+        val session = SessionState()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0"},{"jsonrpc":"2.0","id":87,"method":"tools/call","params":{"name":"echo","arguments":{"text":"y"}}}]""",
+        )
+        val answers = dispatcher.handleBody(batch, session) as JsonArray
+        assertEquals(2, answers.size)
+        assertEquals(McpDispatcher.INVALID_REQUEST, answers[0].jsonObject["error"]!!.jsonObject["code"]!!.jsonPrimitive.int)
+        assertFalse(answers[1].jsonObject["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
     }
 
     @Test fun aMalformedBatchMemberDoesNotLeaveEarlierAdmissions() = runBlocking {

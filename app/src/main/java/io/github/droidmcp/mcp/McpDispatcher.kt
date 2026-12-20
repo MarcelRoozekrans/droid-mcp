@@ -23,17 +23,15 @@ internal fun requestIdKey(id: JsonElement): String {
     if (id !is JsonPrimitive) return "j:" + id.toString()
     if (id.isString) return "s:" + id.content
     val raw = id.content
-    if (raw.length > MAX_NUMERIC_ID_CHARS) return "l:" + raw.length + ":" + raw.hashCode()
     return try {
         // toString() is compact scientific notation; toPlainString() would expand 1e100000000.
+        // Output stays proportional to the input, and equal numbers always share a key.
         val number = BigDecimal(raw).stripTrailingZeros()
         "n:" + if (number.signum() == 0) "0" else number.toString()
     } catch (e: NumberFormatException) {
         "r:" + raw
     }
 }
-
-private const val MAX_NUMERIC_ID_CHARS = 64
 
 /** Hooks for policy (confirmation, audit) around every tool call. */
 interface ToolGate {
@@ -209,53 +207,52 @@ class McpDispatcher(
     }
 
     private suspend fun handleBatch(body: JsonArray, session: SessionState?): JsonElement? {
-        // Apply the batch's cancellation notifications before any member waits on the call lock,
-        // so a cancel placed behind a queued tools/call is not delayed by it.
-        for (element in body) {
-            val msg = element as? JsonObject ?: continue
-            if (msg["id"] != null) continue
-            val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
-            val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
-            applyCancellation(msg, method, params, session)
-        }
-
-        // Admit every tool call in the batch up front: a cancellation from another request then
-        // reaches members still queued behind an earlier one, and duplicate ids fail before any run.
-        // The whole admission phase is inside the cleanup scope, and a malformed member is skipped
-        // here so its normal handler reports the per-member error after valid members have run.
+        // Admit tool calls and apply cancellation notifications in the batch's own order, before
+        // any member waits on the call lock. That way a cancel after its tool call in the same body
+        // stops it before it starts, a cancel before its call is a no-op, and a cancel from another
+        // request still reaches queued members. Malformed members are skipped here so their normal
+        // handler reports the per-member error, and the whole phase is inside the cleanup scope.
         val preAdmitted = arrayOfNulls<ToolCall>(body.size)
         val preKeys = arrayOfNulls<String>(body.size)
         val preResponses = arrayOfNulls<JsonObject>(body.size)
         try {
-            if (session != null) {
-                for ((i, element) in body.withIndex()) {
-                    val msg = element as? JsonObject ?: continue
-                    val id = msg["id"] ?: continue
-                    if ((msg["method"] as? JsonPrimitive)?.contentOrNull != "tools/call") continue
-                    try {
-                        val params = msg["params"] as? JsonObject ?: continue
-                        val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
-                        if (tools().none { it.name == name }) continue
-                        val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-                        val call = ToolCall(name, args)
-                        val key = requestIdKey(id)
-                        when (session.admit(key, call)) {
-                            SessionState.Admission.Accepted -> {
-                                preAdmitted[i] = call
-                                preKeys[i] = key
-                            }
-                            SessionState.Admission.Duplicate ->
-                                preResponses[i] = error(id, INVALID_REQUEST, "Duplicate request id in flight")
-                            SessionState.Admission.Closed ->
-                                preResponses[i] = result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
+            for ((i, element) in body.withIndex()) {
+                val msg = element as? JsonObject ?: continue
+                val id = msg["id"]
+                if (id == null) {
+                    val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
+                    val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
+                    applyCancellation(msg, method, params, session)
+                    continue
+                }
+                if (session == null) continue
+                if ((msg["method"] as? JsonPrimitive)?.contentOrNull != "tools/call") continue
+                try {
+                    val params = msg["params"] as? JsonObject ?: continue
+                    val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                    if (tools().none { it.name == name }) continue
+                    val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
+                    val call = ToolCall(name, args)
+                    val key = requestIdKey(id)
+                    when (session.admit(key, call)) {
+                        SessionState.Admission.Accepted -> {
+                            preAdmitted[i] = call
+                            preKeys[i] = key
                         }
-                    } catch (e: Exception) {
-                        // Malformed member: handle(element) below returns its own error response.
+                        SessionState.Admission.Duplicate ->
+                            preResponses[i] = error(id, INVALID_REQUEST, "Duplicate request id in flight")
+                        SessionState.Admission.Closed ->
+                            preResponses[i] = result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
                     }
+                } catch (e: Exception) {
+                    // Malformed member: handle(element) below returns its own error response.
                 }
             }
             val answers = ArrayList<JsonObject>(body.size)
             for ((i, element) in body.withIndex()) {
+                // Pass 1 already applied id-less messages carrying a method; handle() would apply them again.
+                if (element is JsonObject && element["id"] == null &&
+                    (element["method"] as? JsonPrimitive)?.contentOrNull != null) continue
                 preResponses[i]?.let {
                     answers += it
                     continue

@@ -118,6 +118,21 @@ class SessionStoreTest {
         assertTrue(s.touch(b!!))
     }
 
+    @Test fun aLeasedSessionIsNotEvictedUntilItsRequestReleasesTheLease() {
+        val s = store(max = 1)
+        val a = s.create()
+        val stateA = s.acquireLease(a)!!
+        assertNull(s.tryCreate())
+        assertEquals(1, s.size)
+        assertTrue(s.touch(a))
+
+        stateA.releaseLease()
+        val b = s.tryCreate()
+        assertTrue(b != null)
+        assertFalse(s.touch(a))
+        assertTrue(s.touch(b!!))
+    }
+
     @Test fun closeIfIdleRefusesBusyAndClosesIdleAtomically() {
         val state = SessionState()
         val first = ToolCall("batch", JsonObject(emptyMap()))

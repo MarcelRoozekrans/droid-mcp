@@ -111,7 +111,7 @@ class McpHttpServer(
         val presentedSession = call.request.headers[SESSION_HEADER]
         var sessionState: SessionState? = null
         if (!isInit && presentedSession != null) {
-            sessionState = sessions.acquire(presentedSession)
+            sessionState = sessions.acquireLease(presentedSession)
             if (sessionState == null) {
                 // Unknown/expired session (e.g. the app restarted): client must re-initialize.
                 call.respondText("Session not found", status = HttpStatusCode.NotFound)
@@ -119,17 +119,21 @@ class McpHttpServer(
             }
         }
 
-        val response = dispatcher.handleBody(body, sessionState)
-        if (isInit && response != null) {
-            val newSession = sessions.tryCreate()
-            if (newSession == null) {
-                call.respondText("Too many active sessions; retry later", status = HttpStatusCode.ServiceUnavailable)
-                return
+        try {
+            val response = dispatcher.handleBody(body, sessionState)
+            if (isInit && response != null) {
+                val newSession = sessions.tryCreate()
+                if (newSession == null) {
+                    call.respondText("Too many active sessions; retry later", status = HttpStatusCode.ServiceUnavailable)
+                    return
+                }
+                call.response.header(SESSION_HEADER, newSession)
             }
-            call.response.header(SESSION_HEADER, newSession)
+            if (response == null) call.respond(HttpStatusCode.Accepted)
+            else call.respondText(response.toString(), ContentType.Application.Json)
+        } finally {
+            sessionState?.releaseLease()
         }
-        if (response == null) call.respond(HttpStatusCode.Accepted)
-        else call.respondText(response.toString(), ContentType.Application.Json)
     }
 
     companion object {
