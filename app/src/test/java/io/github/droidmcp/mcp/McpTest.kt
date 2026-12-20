@@ -327,6 +327,35 @@ class McpTest {
         assertNull(call.ifActive { 42 })
     }
 
+    @Test fun hugeNumericRequestIdsProduceBoundedKeys() {
+        val huge = requestIdKey(Json.parseToJsonElement("1e100000000"))
+        assertTrue("key too long: ${huge.length}", huge.length < 64)
+        assertEquals(requestIdKey(Json.parseToJsonElement("100000")), requestIdKey(Json.parseToJsonElement("1e5")))
+        assertEquals(requestIdKey(Json.parseToJsonElement("1")), requestIdKey(Json.parseToJsonElement("1.0")))
+        assertFalse(requestIdKey(Json.parseToJsonElement("1")) == requestIdKey(Json.parseToJsonElement("\"1\"")))
+    }
+
+    @Test fun aMalformedBatchMemberDoesNotLeaveEarlierAdmissions() = runBlocking {
+        val session = SessionState()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"echo","arguments":{"text":"x"}}},{"jsonrpc":"2.0","id":91,"method":"tools/call","params":{"name":{},"arguments":{}}}]""",
+        )
+        val answers = dispatcher.handleBody(batch, session) as JsonArray
+        assertEquals(2, answers.size)
+        val first = answers[0].jsonObject["result"]!!.jsonObject
+        assertFalse(first["isError"]!!.jsonPrimitive.boolean)
+        assertEquals("echo: x", first["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content)
+        assertNotNull(answers[1].jsonObject["error"])
+        assertFalse(session.hasActiveCalls())
+        val retry = dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","id":90,"method":"tools/call","params":{"name":"echo","arguments":{"text":"y"}}}""",
+            ),
+            session,
+        )!!
+        assertFalse(retry["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+    }
+
     @Test fun numericRequestIdsAreCanonicalizedForCancellation() = runBlocking {
         val session = SessionState()
         val call = Json.parseToJsonElement(

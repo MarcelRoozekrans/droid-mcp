@@ -20,22 +20,35 @@ class SessionStore(
     private class Entry(val state: SessionState, var lastUsed: Long)
     private val seen = ConcurrentHashMap<String, Entry>()
 
-    /** Creates and records a new id, after dropping expired *idle* sessions.
-     * A session with active or queued calls is never evicted or closed here, so another client's
-     * initialize cannot stop work that was already accepted; it becomes evictable when it is idle. */
+    /** Creates and records a new id, after dropping expired idle sessions. Throws when all
+     * [max] sessions own active or queued calls, so initialize can ask the client to retry later. */
+    fun create(): String = tryCreate() ?: throw IllegalStateException("All $max sessions are busy")
+
+    /**
+     * Creates and records a new id, or null when all [max] sessions are busy. Expired sessions and
+     * capacity victims are closed through [SessionState.closeIfIdle], atomically with admission:
+     * a session with active or queued calls is never closed or evicted here, so another client's
+     * initialize cannot stop work that was already accepted.
+     */
     @Synchronized
-    fun create(): String {
+    fun tryCreate(): String? {
         val now = clock()
-        seen.entries.removeIf { entry ->
-            val expired = now - entry.value.lastUsed > ttlMs && !entry.value.state.hasActiveCalls()
-            if (expired) entry.value.state.close()
-            expired
+        for (entry in seen.entries.toList()) {
+            val value = entry.value
+            if (now - value.lastUsed > ttlMs && value.state.closeIfIdle()) {
+                seen.remove(entry.key, value)
+            }
         }
         while (seen.size >= max) {
-            val oldest = seen.entries
-                .filter { !it.value.state.hasActiveCalls() }
-                .minByOrNull { it.value.lastUsed }?.key ?: break
-            seen.remove(oldest)?.state?.close()
+            var evicted = false
+            for (entry in seen.entries.sortedBy { it.value.lastUsed }) {
+                if (entry.value.state.closeIfIdle()) {
+                    seen.remove(entry.key, entry.value)
+                    evicted = true
+                    break
+                }
+            }
+            if (!evicted) return null
         }
         return UUID.randomUUID().toString().also { seen[it] = Entry(SessionState(), now) }
     }
@@ -45,9 +58,8 @@ class SessionStore(
     fun acquire(id: String): SessionState? {
         val now = clock()
         val entry = seen[id] ?: return null
-        if (now - entry.lastUsed > ttlMs && !entry.state.hasActiveCalls()) {
-            seen.remove(id)
-            entry.state.close()
+        if (now - entry.lastUsed > ttlMs && entry.state.closeIfIdle()) {
+            seen.remove(id, entry)
             return null
         }
         entry.lastUsed = now

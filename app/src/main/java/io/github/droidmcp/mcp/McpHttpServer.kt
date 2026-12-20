@@ -121,7 +121,12 @@ class McpHttpServer(
 
         val response = dispatcher.handleBody(body, sessionState)
         if (isInit && response != null) {
-            call.response.header(SESSION_HEADER, sessions.create())
+            val newSession = sessions.tryCreate()
+            if (newSession == null) {
+                call.respondText("Too many active sessions; retry later", status = HttpStatusCode.ServiceUnavailable)
+                return
+            }
+            call.response.header(SESSION_HEADER, newSession)
         }
         if (response == null) call.respond(HttpStatusCode.Accepted)
         else call.respondText(response.toString(), ContentType.Application.Json)

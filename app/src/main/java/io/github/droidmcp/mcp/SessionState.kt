@@ -41,6 +41,14 @@ class SessionState {
     /** True while any call admitted under this session is running or queued. */
     fun hasActiveCalls(): Boolean = synchronized(lock) { active.isNotEmpty() }
 
+    /** Closes the session only when it has no active or queued calls, atomically with admission.
+     * Returns false when busy, leaving the session open; DELETE still uses the unconditional [close]. */
+    fun closeIfIdle(): Boolean = synchronized(lock) {
+        if (active.isNotEmpty()) return false
+        closed = true
+        return true
+    }
+
     fun close() {
         synchronized(lock) {
             closed = true

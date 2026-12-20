@@ -52,7 +52,9 @@ skipped when the address and port are unchanged.
    app restarts). Responses are plain `application/json`. Notifications get `202 Accepted`. `GET /mcp`
    returns 405 because the server never pushes server-initiated messages. Each session owns a
    `SessionState`; `DELETE /mcp` removes the session and closes that state, which cancels its active
-   calls and refuses calls already admitted but not yet started.
+   calls and refuses calls already admitted but not yet started. Expiry and capacity eviction close
+   only idle sessions atomically with admission, and when all 64 sessions are busy a new `initialize`
+   gets 503 so the cap is never exceeded.
 2. **Dispatch** (`mcp/McpDispatcher.kt`). Pure Kotlin with no Android dependencies, so it's unit-tested on
    the JVM. It handles `initialize` (version negotiation from `2025-11-25` down to `2024-11-05`), `ping`,
    `tools/list` and `tools/call`, and returns empty lists for the resources and prompts methods. It also

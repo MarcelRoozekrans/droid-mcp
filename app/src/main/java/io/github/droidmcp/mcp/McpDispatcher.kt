@@ -22,12 +22,18 @@ import java.math.BigDecimal
 internal fun requestIdKey(id: JsonElement): String {
     if (id !is JsonPrimitive) return "j:" + id.toString()
     if (id.isString) return "s:" + id.content
+    val raw = id.content
+    if (raw.length > MAX_NUMERIC_ID_CHARS) return "l:" + raw.length + ":" + raw.hashCode()
     return try {
-        "n:" + BigDecimal(id.content).stripTrailingZeros().toPlainString()
+        // toString() is compact scientific notation; toPlainString() would expand 1e100000000.
+        val number = BigDecimal(raw).stripTrailingZeros()
+        "n:" + if (number.signum() == 0) "0" else number.toString()
     } catch (e: NumberFormatException) {
-        "r:" + id.content
+        "r:" + raw
     }
 }
+
+private const val MAX_NUMERIC_ID_CHARS = 64
 
 /** Hooks for policy (confirmation, audit) around every tool call. */
 interface ToolGate {
@@ -215,33 +221,39 @@ class McpDispatcher(
 
         // Admit every tool call in the batch up front: a cancellation from another request then
         // reaches members still queued behind an earlier one, and duplicate ids fail before any run.
+        // The whole admission phase is inside the cleanup scope, and a malformed member is skipped
+        // here so its normal handler reports the per-member error after valid members have run.
         val preAdmitted = arrayOfNulls<ToolCall>(body.size)
         val preKeys = arrayOfNulls<String>(body.size)
         val preResponses = arrayOfNulls<JsonObject>(body.size)
-        if (session != null) {
-            for ((i, element) in body.withIndex()) {
-                val msg = element as? JsonObject ?: continue
-                val id = msg["id"] ?: continue
-                if ((msg["method"] as? JsonPrimitive)?.contentOrNull != "tools/call") continue
-                val params = msg["params"] as? JsonObject ?: continue
-                val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
-                if (tools().none { it.name == name }) continue
-                val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-                val call = ToolCall(name, args)
-                val key = requestIdKey(id)
-                when (session.admit(key, call)) {
-                    SessionState.Admission.Accepted -> {
-                        preAdmitted[i] = call
-                        preKeys[i] = key
+        try {
+            if (session != null) {
+                for ((i, element) in body.withIndex()) {
+                    val msg = element as? JsonObject ?: continue
+                    val id = msg["id"] ?: continue
+                    if ((msg["method"] as? JsonPrimitive)?.contentOrNull != "tools/call") continue
+                    try {
+                        val params = msg["params"] as? JsonObject ?: continue
+                        val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                        if (tools().none { it.name == name }) continue
+                        val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
+                        val call = ToolCall(name, args)
+                        val key = requestIdKey(id)
+                        when (session.admit(key, call)) {
+                            SessionState.Admission.Accepted -> {
+                                preAdmitted[i] = call
+                                preKeys[i] = key
+                            }
+                            SessionState.Admission.Duplicate ->
+                                preResponses[i] = error(id, INVALID_REQUEST, "Duplicate request id in flight")
+                            SessionState.Admission.Closed ->
+                                preResponses[i] = result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
+                        }
+                    } catch (e: Exception) {
+                        // Malformed member: handle(element) below returns its own error response.
                     }
-                    SessionState.Admission.Duplicate ->
-                        preResponses[i] = error(id, INVALID_REQUEST, "Duplicate request id in flight")
-                    SessionState.Admission.Closed ->
-                        preResponses[i] = result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
                 }
             }
-        }
-        try {
             val answers = ArrayList<JsonObject>(body.size)
             for ((i, element) in body.withIndex()) {
                 preResponses[i]?.let {

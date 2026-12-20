@@ -2,6 +2,7 @@ package io.github.droidmcp.mcp
 
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlinx.serialization.json.JsonObject
@@ -98,6 +99,36 @@ class SessionStoreTest {
         s.create() // now idle and expired, a is dropped
         assertFalse(s.touch(a))
         assertFalse(call.isCancelled)
+    }
+
+    @Test fun tryCreateReturnsNullWhenEverySessionIsBusy() {
+        val s = store(max = 1)
+        val a = s.create()
+        val stateA = s.acquire(a)!!
+        val call = ToolCall("batch", JsonObject(emptyMap()))
+        assertEquals(SessionState.Admission.Accepted, stateA.admit("1", call))
+        assertNull(s.tryCreate())
+        assertEquals(1, s.size)
+        assertTrue(s.touch(a))
+
+        stateA.release("1", call)
+        val b = s.tryCreate()
+        assertTrue(b != null)
+        assertFalse(s.touch(a))
+        assertTrue(s.touch(b!!))
+    }
+
+    @Test fun closeIfIdleRefusesBusyAndClosesIdleAtomically() {
+        val state = SessionState()
+        val first = ToolCall("batch", JsonObject(emptyMap()))
+        val second = ToolCall("batch", JsonObject(emptyMap()))
+        assertEquals(SessionState.Admission.Accepted, state.admit("1", first))
+        assertFalse(state.closeIfIdle())
+        assertEquals(SessionState.Admission.Accepted, state.admit("2", second))
+        state.release("1", first)
+        state.release("2", second)
+        assertTrue(state.closeIfIdle())
+        assertEquals(SessionState.Admission.Closed, state.admit("3", ToolCall("batch", JsonObject(emptyMap()))))
     }
 
     @Test fun concurrentCreatesStayBoundedAndUnique() {
