@@ -146,6 +146,8 @@ class AndroidTools(private val app: App) {
             val maxSize = (c.int("max_size") ?: 1024).coerceIn(256, 2048)
             val quality = (c.int("quality") ?: 70).coerceIn(30, 95)
             val bmp = svc.screenshot()
+            // Build element info next to the capture; refs are published only when the image is returned.
+            val pendingSnap = if (marked) Screen.buildSnapshot(svc) else null
             val fullW = bmp.width
             val fullH = bmp.height
             val region = regionSpec?.let { parseRegion(it, fullW, fullH) }
@@ -169,7 +171,8 @@ class AndroidTools(private val app: App) {
                             withContext(Dispatchers.Default) { ScreenSense.changedRegion(previous, current) }
                         } else null
                         if (hadBaseline && diff == null) {
-                            // Nothing changed: keep the existing baseline and return no image (and no ref snapshot).
+                            // Nothing changed: refresh LRU recency, keep the baseline and return no image/refs.
+                            touchBaseline(baseKey)
                             return@ToolDef ToolResult.text("{\"changed\":false}")
                         }
                         changedFlag = true
@@ -189,8 +192,7 @@ class AndroidTools(private val app: App) {
                 }
             }
 
-            val snap = if (marked) Screen.snapshot(svc) else null
-            if (snap != null) drawMarks(bmp, snap)
+            if (pendingSnap != null) drawMarks(bmp, pendingSnap)
             val r = cropRegion
             val source = if (r != null && !(r.x == 0 && r.y == 0 && r.w == fullW && r.h == fullH)) {
                 Bitmap.createBitmap(bmp, r.x, r.y, r.w, r.h)
@@ -200,8 +202,9 @@ class AndroidTools(private val app: App) {
                 source.recycle()
                 bmp.recycle()
             }
-            // Advance the baseline only after the image encoded successfully.
+            // Advance the baseline and publish refs only after the image encoded successfully.
             if (baseKey != null && baselineToStore != null) storeBaseline(baseKey, baselineToStore)
+            if (pendingSnap != null) Screen.publish(pendingSnap)
             val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
             if (r != null || changedFlag != null) {
                 val parts = ArrayList<String>()
@@ -217,7 +220,7 @@ class AndroidTools(private val app: App) {
                 baselineNote?.let { parts += "\"baseline\":\"$it\"" }
                 content += ToolResult.Text("{" + parts.joinToString(",") + "}")
             }
-            if (snap != null) content += ToolResult.Text(snap.text)
+            if (pendingSnap != null) content += ToolResult.Text(pendingSnap.text)
             ToolResult(content)
         },
 
@@ -688,6 +691,11 @@ class AndroidTools(private val app: App) {
         screenshotBaselines[key] = snapshot
     }
 
+    private fun touchBaseline(key: String) {
+        val snapshot = screenshotBaselines.remove(key) ?: return
+        screenshotBaselines[key] = snapshot
+    }
+
     private fun scaledSize(w: Int, h: Int, maxSize: Int): Pair<Int, Int> {
         val longest = max(w, h)
         if (longest <= maxSize) return w to h
@@ -699,8 +707,9 @@ class AndroidTools(private val app: App) {
         val (w, h) = scaledSize(src.width, src.height, maxSize)
         val bmp = if (w != src.width || h != src.height) Bitmap.createScaledBitmap(src, w, h, true) else src
         val out = ByteArrayOutputStream()
-        bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
+        val encoded = bmp.compress(Bitmap.CompressFormat.JPEG, quality, out)
         if (bmp !== src) bmp.recycle()
+        if (!encoded) throw ToolError("Could not encode the screenshot as JPEG")
         return Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP)
     }
 }
