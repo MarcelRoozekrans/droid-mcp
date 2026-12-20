@@ -28,5 +28,8 @@ class ImageRegionTest {
         assertTrue(e.message!!.contains("outside"))
         assertThrows(ToolError::class.java) { parseRegion("-1,20,300,400", 1220, 2712) }
         assertThrows(ToolError::class.java) { parseRegion("10,2500,300,400", 1220, 2712) }
+        // x + w and y + h must not overflow into a passing check.
+        assertThrows(ToolError::class.java) { parseRegion("1,0,2147483647,1", 1220, 2712) }
+        assertThrows(ToolError::class.java) { parseRegion("0,1,1,2147483647", 1220, 2712) }
     }
 }

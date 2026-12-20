@@ -12,7 +12,7 @@ internal fun parseRegion(spec: String, width: Int, height: Int): ImageRegion {
     val nums = parts.map { it.toIntOrNull() ?: throw ToolError("Invalid number in region '$spec'") }
     val (x, y, w, h) = nums
     if (w <= 0 || h <= 0) throw ToolError("region width and height must be positive")
-    if (x < 0 || y < 0 || x + w > width || y + h > height) {
+    if (x < 0 || y < 0 || x.toLong() + w > width.toLong() || y.toLong() + h > height.toLong()) {
         throw ToolError("region $x,$y,$w,$h is outside the ${width}x${height} screen")
     }
     return ImageRegion(x, y, w, h)

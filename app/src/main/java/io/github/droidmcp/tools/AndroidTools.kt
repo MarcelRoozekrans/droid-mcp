@@ -124,9 +124,11 @@ class AndroidTools(private val app: App) {
                 "you need before scaling; a cropped image stays sharper at the same max_size and costs fewer tokens. " +
                 "Use only_changed=true to crop to the area that changed since this MCP session's previous full " +
                 "screenshot, or get text-only {\"changed\":false} when nothing changed. When an image is cropped the " +
-                "result includes a JSON line with region, image size and scale (device_x = origin_x + px / scale). " +
-                "With mark_elements=true, element refs are drawn on the image and the matching element list is " +
-                "returned too (a fresh snapshot, so earlier refs become stale).",
+                "result includes a JSON line with region, image size and scale_x/scale_y (device_x = region_x + " +
+                "px / scale_x, device_y = region_y + py / scale_y). only_changed advances the session baseline; if " +
+                "a reply is lost or encoding fails, request a full screenshot (omit only_changed) to restore the " +
+                "complete current view. With mark_elements=true, element refs are drawn on the image and the " +
+                "matching element list is returned too (a fresh snapshot, so earlier refs become stale).",
             inputSchema = Schema.obj(
                 "max_size" to Schema.int("Longest side in pixels of the returned image (default 1024, max 2048); applies after cropping"),
                 "quality" to Schema.int("JPEG quality 30-95 (default 70)"),
@@ -143,7 +145,6 @@ class AndroidTools(private val app: App) {
             if (onlyChanged && regionSpec != null) throw ToolError("only_changed cannot be combined with region")
             val maxSize = (c.int("max_size") ?: 1024).coerceIn(256, 2048)
             val quality = (c.int("quality") ?: 70).coerceIn(30, 95)
-            val snap = if (marked) Screen.snapshot(svc) else null
             val bmp = svc.screenshot()
             val fullW = bmp.width
             val fullH = bmp.height
@@ -153,6 +154,7 @@ class AndroidTools(private val app: App) {
             var changedFlag: Boolean? = null
             var changedCells: Int? = null
             var baselineNote: String? = null
+            var baselineToStore: ScreenSense.FrameSnapshot? = null
             val baseKey = c.clientKey
             if (region == null) {
                 if (baseKey != null) {
@@ -167,7 +169,7 @@ class AndroidTools(private val app: App) {
                             withContext(Dispatchers.Default) { ScreenSense.changedRegion(previous, current) }
                         } else null
                         if (hadBaseline && diff == null) {
-                            storeBaseline(baseKey, current)
+                            // Nothing changed: keep the existing baseline and return no image (and no ref snapshot).
                             return@ToolDef ToolResult.text("{\"changed\":false}")
                         }
                         changedFlag = true
@@ -179,7 +181,7 @@ class AndroidTools(private val app: App) {
                             baselineNote = "first"
                         }
                     }
-                    storeBaseline(baseKey, current)
+                    baselineToStore = current
                 } else if (onlyChanged) {
                     changedFlag = true
                     baselineNote = "none"
@@ -187,6 +189,7 @@ class AndroidTools(private val app: App) {
                 }
             }
 
+            val snap = if (marked) Screen.snapshot(svc) else null
             if (snap != null) drawMarks(bmp, snap)
             val r = cropRegion
             val source = if (r != null && !(r.x == 0 && r.y == 0 && r.w == fullW && r.h == fullH)) {
@@ -197,6 +200,8 @@ class AndroidTools(private val app: App) {
                 source.recycle()
                 bmp.recycle()
             }
+            // Advance the baseline only after the image encoded successfully.
+            if (baseKey != null && baselineToStore != null) storeBaseline(baseKey, baselineToStore)
             val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
             if (r != null || changedFlag != null) {
                 val parts = ArrayList<String>()
@@ -204,7 +209,8 @@ class AndroidTools(private val app: App) {
                     val (iw, ih) = scaledSize(r.w, r.h, maxSize)
                     parts += "\"region\":\"${r.x},${r.y},${r.w},${r.h}\""
                     parts += "\"image\":\"${iw}x${ih}\""
-                    parts += "\"scale\":" + String.format(Locale.US, "%.3f", iw.toDouble() / r.w)
+                    parts += "\"scale_x\":${iw.toDouble() / r.w}"
+                    parts += "\"scale_y\":${ih.toDouble() / r.h}"
                 }
                 if (changedFlag != null) parts += "\"changed\":$changedFlag"
                 changedCells?.let { parts += "\"cells\":$it" }

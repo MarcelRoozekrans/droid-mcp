@@ -62,10 +62,16 @@ model turn.
 | `only_changed` | bool | false | Compare a 4px average-luma grid with this MCP session's previous full screenshot and crop to the changed area (expanded by 24 device px). Returns text-only `{"changed":false}` with no image when nothing changed. The first call for a session (or a sessionless call) returns the full frame with `"baseline":"first"` or `"baseline":"none"`. |
 
 When an image is cropped (by `region` or `only_changed`), the result includes one JSON text line with
-`region`, the encoded `image` size and `scale` (`device_x = region_x + pixel_x / scale`). `only_changed`
-also reports `changed` and the number of changed luma `cells`. Full-frame `screenshot` calls, including
-`only_changed`, update that session's baseline; `region` calls do not. Baselines are kept per MCP
-session (bounded to the last 8 active sessions) so one client cannot advance another's change view.
+`region`, the encoded `image` size and `scale_x` / `scale_y` (full-precision ratios;
+`device_x = region_x + pixel_x / scale_x`, `device_y = region_y + pixel_y / scale_y`). Both ratios are
+reported because each dimension scales and rounds independently for narrow crops. `only_changed` also
+reports `changed` and the number of changed luma `cells`. Full-frame `screenshot` calls, including
+`only_changed`, advance that session's baseline after the image encodes successfully; `region` calls do
+not. `only_changed` with `mark_elements=true` does not take an element snapshot on the unchanged result,
+so existing refs stay valid. If an image reply is lost or encoding fails before you saw it, call a full
+`screenshot` (omit `only_changed`) to restore the complete current view and reset the baseline.
+Baselines are kept per MCP session (bounded to the last 8 active sessions) so one client cannot advance
+another's change view.
 
 Example: after tapping Upgrade in a panel, request `screenshot({ region: "300,600,620,900", max_size: 512, quality: 45 })`
 to read only the panel; or `screenshot({ only_changed: true, max_size: 512, quality: 45 })` to get the
