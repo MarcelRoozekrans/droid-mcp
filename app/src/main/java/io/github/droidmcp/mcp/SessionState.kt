@@ -38,6 +38,9 @@ class SessionState {
         synchronized(lock) { active[requestId]?.cancel() }
     }
 
+    /** True while any call admitted under this session is running or queued. */
+    fun hasActiveCalls(): Boolean = synchronized(lock) { active.isNotEmpty() }
+
     fun close() {
         synchronized(lock) {
             closed = true

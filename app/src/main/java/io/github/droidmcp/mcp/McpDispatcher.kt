@@ -15,6 +15,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import kotlinx.serialization.json.putJsonObject
+import java.math.BigDecimal
+
+/** Normalizes a JSON-RPC request id for session admission and cancellation lookup: numerically
+ * equivalent numbers (`1`, `1.0`, `1e0`) share a key, while string ids stay distinct from numbers. */
+internal fun requestIdKey(id: JsonElement): String {
+    if (id !is JsonPrimitive) return "j:" + id.toString()
+    if (id.isString) return "s:" + id.content
+    return try {
+        "n:" + BigDecimal(id.content).stripTrailingZeros().toPlainString()
+    } catch (e: NumberFormatException) {
+        "r:" + id.content
+    }
+}
 
 /** Hooks for policy (confirmation, audit) around every tool call. */
 interface ToolGate {
@@ -63,7 +76,7 @@ class McpDispatcher(
         msg is JsonObject && (msg["method"] as? JsonPrimitive)?.contentOrNull == "initialize"
 
     /** Handles one message. Returns null for notifications and client responses. */
-    suspend fun handle(msg: JsonElement, session: SessionState? = null): JsonObject? {
+    suspend fun handle(msg: JsonElement, session: SessionState? = null, preAdmitted: ToolCall? = null): JsonObject? {
         if (msg !is JsonObject) return error(null, INVALID_REQUEST, "Invalid Request")
         val id = msg["id"]
         val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
@@ -74,10 +87,7 @@ class McpDispatcher(
             // notifications/initialized, cancelled, ... get no reply; a cancellation is applied
             // immediately, without taking the call lock of the call it cancels. Without a session
             // there is no shared identity to cancel by, so a sessionless notification is ignored.
-            if (method == "notifications/cancelled" && isJsonRpc20(msg)) {
-                val requestId = params["requestId"]
-                if (requestId != null) session?.cancelRequest(requestId.toString())
-            }
+            applyCancellation(msg, method, params, session)
             return null
         }
 
@@ -86,7 +96,7 @@ class McpDispatcher(
                 "initialize" -> result(id, initialize(params))
                 "ping" -> result(id, JsonObject(emptyMap()))
                 "tools/list" -> result(id, listTools())
-                "tools/call" -> callTool(id, params, session)
+                "tools/call" -> callTool(id, params, session, preAdmitted)
                 "resources/list" -> result(id, buildJsonObject { putJsonArray("resources") {} })
                 "resources/templates/list" -> result(id, buildJsonObject { putJsonArray("resourceTemplates") {} })
                 "prompts/list" -> result(id, buildJsonObject { putJsonArray("prompts") {} })
@@ -140,15 +150,23 @@ class McpDispatcher(
         return version.isString && version.content == "2.0"
     }
 
-    private suspend fun callTool(id: JsonElement, params: JsonObject, session: SessionState?): JsonObject {
+    private fun applyCancellation(msg: JsonObject, method: String?, params: JsonObject, session: SessionState?) {
+        if (method != "notifications/cancelled" || !isJsonRpc20(msg)) return
+        val requestId = params["requestId"] ?: return
+        session?.cancelRequest(requestIdKey(requestId))
+    }
+
+    private suspend fun callTool(
+        id: JsonElement, params: JsonObject, session: SessionState?, preAdmitted: ToolCall? = null,
+    ): JsonObject {
         val name = params["name"]?.jsonPrimitive?.contentOrNull
             ?: return error(id, INVALID_PARAMS, "Missing tool name")
         val tool = tools().firstOrNull { it.name == name }
             ?: return error(id, INVALID_PARAMS, "Unknown tool: $name")
         val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
-        val call = ToolCall(name, args)
-        val requestId = id.toString()
-        if (session != null) {
+        val call = preAdmitted ?: ToolCall(name, args)
+        val requestId = requestIdKey(id)
+        if (preAdmitted == null && session != null) {
             when (session.admit(requestId, call)) {
                 SessionState.Admission.Duplicate -> return error(id, INVALID_REQUEST, "Duplicate request id in flight")
                 SessionState.Admission.Closed ->
@@ -180,11 +198,69 @@ class McpDispatcher(
 
     /** Processes a POST body: a single message or (pre-2025-06-18) a batch. */
     suspend fun handleBody(body: JsonElement, session: SessionState? = null): JsonElement? = when (body) {
-        is JsonArray -> {
-            if (body.isEmpty()) error(null, INVALID_REQUEST, "Empty batch")
-            else body.mapNotNull { handle(it, session) }.takeIf { it.isNotEmpty() }?.let(::JsonArray)
-        }
+        is JsonArray -> if (body.isEmpty()) error(null, INVALID_REQUEST, "Empty batch") else handleBatch(body, session)
         else -> handle(body, session)
+    }
+
+    private suspend fun handleBatch(body: JsonArray, session: SessionState?): JsonElement? {
+        // Apply the batch's cancellation notifications before any member waits on the call lock,
+        // so a cancel placed behind a queued tools/call is not delayed by it.
+        for (element in body) {
+            val msg = element as? JsonObject ?: continue
+            if (msg["id"] != null) continue
+            val method = (msg["method"] as? JsonPrimitive)?.contentOrNull
+            val params = msg["params"] as? JsonObject ?: JsonObject(emptyMap())
+            applyCancellation(msg, method, params, session)
+        }
+
+        // Admit every tool call in the batch up front: a cancellation from another request then
+        // reaches members still queued behind an earlier one, and duplicate ids fail before any run.
+        val preAdmitted = arrayOfNulls<ToolCall>(body.size)
+        val preKeys = arrayOfNulls<String>(body.size)
+        val preResponses = arrayOfNulls<JsonObject>(body.size)
+        if (session != null) {
+            for ((i, element) in body.withIndex()) {
+                val msg = element as? JsonObject ?: continue
+                val id = msg["id"] ?: continue
+                if ((msg["method"] as? JsonPrimitive)?.contentOrNull != "tools/call") continue
+                val params = msg["params"] as? JsonObject ?: continue
+                val name = params["name"]?.jsonPrimitive?.contentOrNull ?: continue
+                if (tools().none { it.name == name }) continue
+                val args = params["arguments"] as? JsonObject ?: JsonObject(emptyMap())
+                val call = ToolCall(name, args)
+                val key = requestIdKey(id)
+                when (session.admit(key, call)) {
+                    SessionState.Admission.Accepted -> {
+                        preAdmitted[i] = call
+                        preKeys[i] = key
+                    }
+                    SessionState.Admission.Duplicate ->
+                        preResponses[i] = error(id, INVALID_REQUEST, "Duplicate request id in flight")
+                    SessionState.Admission.Closed ->
+                        preResponses[i] = result(id, ToolResult.error("Request cancelled: the session was deleted").toJson())
+                }
+            }
+        }
+        try {
+            val answers = ArrayList<JsonObject>(body.size)
+            for ((i, element) in body.withIndex()) {
+                preResponses[i]?.let {
+                    answers += it
+                    continue
+                }
+                val admitted = preAdmitted[i]
+                val response = if (admitted != null) handle(element, session, admitted) else handle(element, session)
+                if (response != null) answers += response
+            }
+            return answers.takeIf { it.isNotEmpty() }?.let(::JsonArray)
+        } finally {
+            if (session != null) {
+                for (i in body.indices) {
+                    val call = preAdmitted[i] ?: continue
+                    session.release(preKeys[i]!!, call)
+                }
+            }
+        }
     }
 }
 

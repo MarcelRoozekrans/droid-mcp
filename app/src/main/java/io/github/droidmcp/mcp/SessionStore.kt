@@ -20,28 +20,32 @@ class SessionStore(
     private class Entry(val state: SessionState, var lastUsed: Long)
     private val seen = ConcurrentHashMap<String, Entry>()
 
-    /** Creates and records a new id, after dropping the ones that have expired. */
+    /** Creates and records a new id, after dropping expired *idle* sessions.
+     * A session with active or queued calls is never evicted or closed here, so another client's
+     * initialize cannot stop work that was already accepted; it becomes evictable when it is idle. */
     @Synchronized
     fun create(): String {
         val now = clock()
         seen.entries.removeIf { entry ->
-            val expired = now - entry.value.lastUsed > ttlMs
+            val expired = now - entry.value.lastUsed > ttlMs && !entry.value.state.hasActiveCalls()
             if (expired) entry.value.state.close()
             expired
         }
         while (seen.size >= max) {
-            val oldest = seen.entries.minByOrNull { it.value.lastUsed }?.key ?: break
+            val oldest = seen.entries
+                .filter { !it.value.state.hasActiveCalls() }
+                .minByOrNull { it.value.lastUsed }?.key ?: break
             seen.remove(oldest)?.state?.close()
         }
         return UUID.randomUUID().toString().also { seen[it] = Entry(SessionState(), now) }
     }
 
-    /** The state of a live [id], sliding its expiry; null when the id is unknown or expired. */
+    /** The state of a live [id], sliding its expiry; null when the id is unknown or expired idle. */
     @Synchronized
     fun acquire(id: String): SessionState? {
         val now = clock()
         val entry = seen[id] ?: return null
-        if (now - entry.lastUsed > ttlMs) {
+        if (now - entry.lastUsed > ttlMs && !entry.state.hasActiveCalls()) {
             seen.remove(id)
             entry.state.close()
             return null

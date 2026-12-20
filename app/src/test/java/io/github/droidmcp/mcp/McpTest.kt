@@ -3,6 +3,7 @@ package io.github.droidmcp.mcp
 import io.github.droidmcp.tools.parsePoints
 import io.github.droidmcp.tools.tapCancelledMessage
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -301,7 +302,7 @@ class McpTest {
         batchStarted.await()
         val duplicate = dispatcher.handle(
             Json.parseToJsonElement(
-                """{"jsonrpc":"2.0","id":44,"method":"tools/call","params":{"name":"batch","arguments":{"points":"3,3"}}}""",
+                """{"jsonrpc":"2.0","id":44.0,"method":"tools/call","params":{"name":"batch","arguments":{"points":"3,3"}}}""",
             ),
             session,
         )!!
@@ -326,6 +327,99 @@ class McpTest {
         assertNull(call.ifActive { 42 })
     }
 
+    @Test fun numericRequestIdsAreCanonicalizedForCancellation() = runBlocking {
+        val session = SessionState()
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, session) }
+        batchStarted.await()
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1.0}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertTrue(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Tap batch cancelled before point 2,2 after 1 of 3 taps were applied.",
+            result["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+    }
+
+    @Test fun stringAndNumericRequestIdsDoNotCollide() = runBlocking {
+        val session = SessionState()
+        val call = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2;3,3"}}}""",
+        )
+        val running = async(Dispatchers.Default) { dispatcher.handle(call, session) }
+        batchStarted.await()
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        val result = running.await()!!["result"]!!.jsonObject
+        assertFalse(result["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(3, batchApplied)
+    }
+
+    @Test fun aBatchCancellationNotificationIsAppliedBeforeItsQueuedCallWaits() = runBlocking {
+        val session = SessionState()
+        val firstCall = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1;2,2"}}}""",
+        )
+        val first = async(Dispatchers.Default) { dispatcher.handle(firstCall, session) }
+        batchStarted.await()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"batch","arguments":{"points":"9,9"}}},{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":70}}]""",
+        )
+        val second = async(start = CoroutineStart.UNDISPATCHED) { dispatcher.handleBody(batch, session) }
+        releaseFirstTap.complete(Unit)
+        val firstResult = first.await()!!["result"]!!.jsonObject
+        assertTrue(firstResult["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Tap batch cancelled before point 2,2 after 1 of 2 taps were applied.",
+            firstResult["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+        val answers = second.await() as JsonArray
+        assertEquals(1, answers.size)
+        assertFalse(answers[0].jsonObject["result"]!!.jsonObject["isError"]!!.jsonPrimitive.boolean)
+    }
+
+    @Test fun aCancellationFromAnotherRequestReachesAQueuedBatchMember() = runBlocking {
+        val session = SessionState()
+        val firstCall = Json.parseToJsonElement(
+            """{"jsonrpc":"2.0","id":80,"method":"tools/call","params":{"name":"batch","arguments":{"points":"1,1"}}}""",
+        )
+        val first = async(Dispatchers.Default) { dispatcher.handle(firstCall, session) }
+        batchStarted.await()
+        val batch = Json.parseToJsonElement(
+            """[{"jsonrpc":"2.0","id":81,"method":"tools/call","params":{"name":"batch","arguments":{"points":"5,5;6,6"}}}]""",
+        )
+        val second = async(start = CoroutineStart.UNDISPATCHED) { dispatcher.handleBody(batch, session) }
+        dispatcher.handle(
+            Json.parseToJsonElement(
+                """{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":81}}""",
+            ),
+            session,
+        )
+        releaseFirstTap.complete(Unit)
+        val firstResult = first.await()!!["result"]!!.jsonObject
+        assertFalse(firstResult["isError"]!!.jsonPrimitive.boolean)
+        val answers = second.await() as JsonArray
+        val member = answers[0].jsonObject["result"]!!.jsonObject
+        assertTrue(member["isError"]!!.jsonPrimitive.boolean)
+        assertEquals(
+            "Request cancelled before it started",
+            member["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
+        )
+    }
+
     @Test fun closingASessionStopsRemainingElementsOfAnAcceptedBatch() = runBlocking {
         val session = SessionState()
         val body = Json.parseToJsonElement(
@@ -346,7 +440,7 @@ class McpTest {
         val second = answers[1].jsonObject["result"]!!.jsonObject
         assertTrue(second["isError"]!!.jsonPrimitive.boolean)
         assertEquals(
-            "Request cancelled: the session was deleted",
+            "Request cancelled before it started",
             second["content"]!!.jsonArray[0].jsonObject["text"]!!.jsonPrimitive.content,
         )
         assertEquals(1, batchApplied)

@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlinx.serialization.json.JsonObject
 import java.util.Collections
 import java.util.HashSet
 import java.util.concurrent.Executors
@@ -71,6 +72,32 @@ class SessionStoreTest {
         assertFalse(s.touch(b))
         assertTrue(s.touch(a))
         assertTrue(s.touch(c))
+    }
+
+    @Test fun busySessionsAreNotEvictedOrExpired() {
+        val s = store(ttlMs = 1000, max = 2)
+        val a = s.create()
+        val stateA = s.acquire(a)!!
+        val call = ToolCall("batch", JsonObject(emptyMap()))
+        assertEquals(SessionState.Admission.Accepted, stateA.admit("1", call))
+        now = 10
+        val b = s.create()
+        now = 20
+        val c = s.create() // a is oldest but busy: b is evicted instead
+        assertTrue(s.touch(a))
+        assertFalse(s.touch(b))
+        assertTrue(s.touch(c))
+        assertFalse(call.isCancelled)
+
+        now = 5000 // past the TTL, but a still has an active call
+        assertTrue(s.touch(a))
+        assertFalse(call.isCancelled)
+
+        stateA.release("1", call)
+        now = 50_000
+        s.create() // now idle and expired, a is dropped
+        assertFalse(s.touch(a))
+        assertFalse(call.isCancelled)
     }
 
     @Test fun concurrentCreatesStayBoundedAndUnique() {

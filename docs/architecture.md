@@ -60,7 +60,10 @@ skipped when the address and port are unchanged.
    call of its session cancelled immediately, without waiting for the call mutex; handlers observe
    `ToolCall.isCancelled` between steps. A queued call that was cancelled returns an error before it
    starts. Sessionless calls have no cancellation identity, so a cancellation notification without a
-   session is ignored; duplicate in-flight request ids in one session are rejected.
+   session is ignored; duplicate in-flight request ids in one session are rejected after numeric
+   normalization (`1`, `1.0` and `1e0` share a key; string ids stay distinct). Batch tool calls are
+   admitted up front, so a cancellation from another request reaches a member queued behind an
+   earlier one, and the batch's own cancellation notifications are applied before it waits.
 3. **Serialization.** All `tools/call` executions go through a single `Mutex`. Phone input isn't
    concurrent anyway, and this is what makes confirmations safe: no other tool can run, and so tap
    *Allow*, while a prompt is waiting.
