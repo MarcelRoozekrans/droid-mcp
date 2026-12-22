@@ -8,6 +8,7 @@ import android.hardware.display.DisplayManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import io.github.droidmcp.mcp.GestureTimeoutException
 import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolError
@@ -91,7 +92,7 @@ class PilotService : AccessibilityService() {
                 }
             }
         }
-        return completed ?: throw ToolError(
+        return completed ?: throw GestureTimeoutException(
             "Gesture timed out after ${GESTURE_TIMEOUT_MS / 1000}s: the screen may be off or locked",
         )
     }
@@ -110,6 +111,7 @@ class PilotService : AccessibilityService() {
     private class RetryableScreenshot : Exception()
 
     private suspend fun screenshotOnce(): Bitmap {
+        val delivered = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
         val bitmap = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
             suspendCancellableCoroutine { c ->
                 takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
@@ -117,12 +119,19 @@ class PilotService : AccessibilityService() {
                         val hb = result.hardwareBuffer
                         val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
                         hb.close()
-                        if (!c.isActive) {
-                            bmp?.recycle()
+                        if (bmp == null) {
+                            if (c.isActive) c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
                             return
                         }
-                        if (bmp != null) c.resume(bmp)
-                        else c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
+                        if (!c.isActive) {
+                            bmp.recycle()
+                            return
+                        }
+                        // Track ownership until delivery succeeds; recycle on cancellation/timeout.
+                        delivered.set(bmp)
+                        c.resume(bmp) { _, _, _ ->
+                            if (delivered.compareAndSet(bmp, null)) bmp.recycle()
+                        }
                     }
 
                     override fun onFailure(errorCode: Int) {
@@ -142,9 +151,15 @@ class PilotService : AccessibilityService() {
                 })
             }
         }
-        return bitmap ?: throw ToolError(
-            "Screenshot timed out after ${SCREENSHOT_TIMEOUT_MS / 1000}s: the screen may be off or locked",
-        )
+        if (bitmap == null) {
+            // The outer timeout may discard a value delivered at the boundary; recycle our copy if so.
+            delivered.getAndSet(null)?.recycle()
+            throw ToolError(
+                "Screenshot timed out after ${SCREENSHOT_TIMEOUT_MS / 1000}s: the screen may be off or locked",
+            )
+        }
+        delivered.set(null) // ownership transfers to the caller
+        return bitmap
     }
 
     companion object {

@@ -21,6 +21,7 @@ import io.github.droidmcp.a11y.Actions
 import io.github.droidmcp.a11y.NotifListener
 import io.github.droidmcp.a11y.PilotService
 import io.github.droidmcp.a11y.Screen
+import io.github.droidmcp.mcp.GestureTimeoutException
 import io.github.droidmcp.mcp.Schema
 import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolCancelledException
@@ -327,6 +328,8 @@ class AndroidTools(private val app: App) {
                     Actions.tapAt(svc, p.first, p.second, call = c)
                 } catch (e: ToolCancelledException) {
                     throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+                } catch (e: GestureTimeoutException) {
+                    throw ToolError(tapTimedOutMessage(p.first, p.second, applied, points.size))
                 }
                 if (!delivered) {
                     throw ToolError(

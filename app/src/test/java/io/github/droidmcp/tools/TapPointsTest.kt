@@ -50,6 +50,14 @@ class TapPointsTest {
         assertEquals("Tap batch cancelled before point 500,600 after 2 of 5 taps were applied.", msg)
     }
 
+    @Test fun timedOutTapMessageKeepsTheCompletedPrefixAndUnknownOutcome() {
+        val msg = tapTimedOutMessage(500, 600, 2, 5)
+        assertTrue(msg.contains("500,600"))
+        assertTrue(msg.contains("2 of 5 taps completed"))
+        assertTrue(msg.contains("outcome is unknown"))
+        assertTrue(msg.contains("remaining taps were not sent"))
+    }
+
     @Test fun validateRejectsAnyPointOutsideTheScreenBeforeTapping() {
         validatePoints(listOf(0 to 0, 1219 to 2711), 1220, 2712)
         val neg = assertThrows(ToolError::class.java) { validatePoints(listOf(10 to 10, -1 to 5), 1220, 2712) }

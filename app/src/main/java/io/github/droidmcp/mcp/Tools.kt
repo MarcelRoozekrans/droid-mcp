@@ -17,6 +17,9 @@ open class ToolError(message: String) : Exception(message)
 /** The client cancelled the call, e.g. while a confirmation prompt was pending. */
 class ToolCancelledException : ToolError("Request cancelled")
 
+/** A gesture was submitted but Android's result callback did not arrive before the timeout. */
+class GestureTimeoutException(message: String) : ToolError(message)
+
 class ToolResult(val content: List<Content>, val isError: Boolean = false) {
     sealed interface Content
     data class Text(val text: String) : Content

@@ -81,7 +81,9 @@ Apps that set `FLAG_SECURE` return an error instead of an image. Use `get_screen
 
 If the display turns off or locks, the accessibility screenshot callback is bounded at 5 s and a
 gesture callback at 10 s; the call returns a clear timeout `ToolError` instead of holding the tool
-mutex. Unlock the phone and retry.
+mutex. For `tap_many`, a gesture timeout keeps the completed-tap count, reports the timed-out point
+as having an unknown outcome (it may still be applied), and notes that remaining taps were not sent.
+Unlock the phone, check the screen, and retry only what is still needed.
 
 ### `screen_state`
 Compact text state of the screen. Read-only, no image returned. Poll it between taps or after `tap_many`
