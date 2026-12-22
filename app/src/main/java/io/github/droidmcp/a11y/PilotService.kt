@@ -143,8 +143,16 @@ class PilotService : AccessibilityService() {
         takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
             override fun onSuccess(result: ScreenshotResult) {
                 val hb = result.hardwareBuffer
-                val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
-                hb.close()
+                val bmp = try {
+                    Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
+                } catch (e: Exception) {
+                    channel.trySend(
+                        ShotOutcome.Failure(ToolError("Screenshot failed: could not decode buffer: ${e.message}")),
+                    )
+                    return
+                } finally {
+                    hb.close()
+                }
                 if (bmp == null) {
                     channel.trySend(ShotOutcome.Failure(ToolError("Screenshot failed: could not decode buffer")))
                     return
@@ -166,11 +174,12 @@ class PilotService : AccessibilityService() {
                 channel.trySend(ShotOutcome.Failure(err))
             }
         })
+        var received: ShotOutcome? = null
         try {
             val outcome = try {
                 withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
                     if (call == null) {
-                        channel.receive()
+                        channel.receive().also { received = it }
                     } else {
                         coroutineScope {
                             val watcher = launch {
@@ -178,7 +187,7 @@ class PilotService : AccessibilityService() {
                                 channel.cancel()
                             }
                             try {
-                                channel.receive()
+                                channel.receive().also { received = it }
                             } finally {
                                 watcher.cancel()
                             }
@@ -194,11 +203,19 @@ class PilotService : AccessibilityService() {
                 )
             }
             return when (outcome) {
-                is ShotOutcome.Image -> outcome.bitmap
-                is ShotOutcome.Failure -> throw outcome.error
+                is ShotOutcome.Image -> {
+                    received = null // ownership transfers to the caller
+                    outcome.bitmap
+                }
+                is ShotOutcome.Failure -> {
+                    received = null
+                    throw outcome.error
+                }
             }
         } finally {
             channel.cancel()
+            // If timeout or cancellation discarded an image after receive(), recycle it here.
+            (received as? ShotOutcome.Image)?.bitmap?.recycle()
         }
     }
 
