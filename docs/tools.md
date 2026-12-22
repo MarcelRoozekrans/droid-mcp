@@ -61,10 +61,12 @@ model turn.
 | `region` | string | none | Crop area in device pixels as `x,y,w,h` before scaling. Keeps the panel you need sharp at the same token budget. Clamped to the screen: partly off-screen edges are trimmed and the metadata `region` reports the actual crop; a rectangle that does not overlap the screen is an error. Cannot be combined with `only_changed`. |
 | `only_changed` | bool | false | Compare a 4px average-luma grid with this MCP session's previous full screenshot and crop to the changed area (expanded by 24 device px). Returns text-only `{"changed":false}` with no image when nothing changed. The first call for a session (or a sessionless call) returns the full frame with `"baseline":"first"` or `"baseline":"none"`. |
 
-When an image is cropped (by `region` or `only_changed`), the result includes one JSON text line with
-`region`, the encoded `image` size and `scale_x` / `scale_y` (full-precision ratios;
-`device_x = region_x + pixel_x / scale_x`, `device_y = region_y + pixel_y / scale_y`). Both ratios are
-reported because each dimension scales and rounds independently for narrow crops. `only_changed` also
+Every image reply includes one JSON text line with `region`, the encoded `image` size and
+`scale_x` / `scale_y` (full-precision ratios; `device_x = region_x + pixel_x / scale_x`,
+`device_y = region_y + pixel_y / scale_y`). A full-frame screenshot reports
+`region: "0,0,screenW,screenH"`, so clients never need to guess a pixel-to-device factor from
+`max_size`. Both ratios are reported because each dimension scales and rounds independently for
+narrow crops. `only_changed` also
 reports `changed` and the number of changed luma `cells`. Full-frame `screenshot` calls, including
 `only_changed`, advance that session's baseline after the image encodes successfully; `region` calls do
 not. `only_changed` with `mark_elements=true` does not take an element snapshot on the unchanged result,
@@ -121,6 +123,9 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 | `points` | string | required | Screen points as `x,y` pairs separated by `;` or newlines, at most 100. |
 | `interval_ms` | int | 150 | Pause between taps, 0–2000. |
 | `wait_ms` | int | 0 | Extra pause after the last tap before the screen settle check, 0–5000. |
+| `snapshot_ms` | int | none | Requested delay in ms after the last tap completes before taking one snapshot JPEG, 0–2000. Omit for no image. |
+| `snapshot_max_size` | int | 1024 | Snapshot longest side in pixels, 256–2048. |
+| `snapshot_quality` | int | 50 | Snapshot JPEG quality, 30–95. |
 
 Runs each point as a short gesture in one call: repeated taps on one point, double taps (the same point
 twice, `interval_ms` around 110) or a planned sequence. Every point is bounds-checked before the first tap.
@@ -128,6 +133,18 @@ Like `tap`, each point asks the owner for confirmation when the element at that 
 label. A denied confirmation names the point and how many taps were already applied, and keeps its
 no-retry instruction. A gesture Android cancels returns a gesture-cancelled error with the point and the
 number of completed taps; a submitted but Android-cancelled tap is not counted in `applied`.
+
+With `snapshot_ms`, the call requests one full-frame JPEG that many milliseconds after the last tap
+completes (before `wait_ms` and the settle wait) and returns it with the same `region`/`image`/
+`scale_x`/`scale_y` text line as `screenshot`; this can catch click animations and verify where a tap
+landed. The summary reports the requested delay and the measured time from the last tap to the
+returned frame, because the system's ~333 ms minimum screenshot interval can add a retry delay; avoid a
+`screenshot` call in the same `execute` right before the tap if you need a short animation. If the
+snapshot fails after the taps completed (for example a secure window, timeout or rate limit), the call
+still settles and reports all completed taps plus a separate snapshot warning, so the taps must not be
+repeated. The snapshot is independent of the per-session `only_changed` baseline. Cancellation is
+polled during the snapshot delay, retry backoff, capture and encoding; a cancelled call skips the
+image but still reports the applied taps.
 
 `notifications/cancelled` stops the remaining taps only when the call has an MCP session; sessionless
 calls cannot be cancelled by a notification. For a session-backed call, cancellation stops the batch
