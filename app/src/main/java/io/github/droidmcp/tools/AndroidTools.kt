@@ -286,11 +286,17 @@ class AndroidTools(private val app: App) {
                 "at most 100; every point is bounds-checked before the first tap. Like tap, each point asks " +
                 "the owner for confirmation when the element at that position has a sensitive label. " +
                 "Each tap is a short gesture, spaced by interval_ms; wait_ms adds a pause after the last tap. " +
-                "Returns once the screen has settled.",
+                "Set snapshot_ms to take one JPEG that many ms after the last tap completes (before wait_ms " +
+                "and the settle wait) to catch click animations or verify where the tap landed; the reply then " +
+                "also has region/image/scale_x/scale_y metadata and the snapshot does not change the screenshot " +
+                "only_changed baseline. Returns once the screen has settled.",
             inputSchema = Schema.obj(
                 "points" to Schema.str("Points as x,y pairs separated by ';' or newlines, e.g. \"380,2428;380,2428\""),
                 "interval_ms" to Schema.int("Pause between taps (default 150, range 0-2000)"),
                 "wait_ms" to Schema.int("Extra pause after the last tap, before settling (default 0, range 0-5000)"),
+                "snapshot_ms" to Schema.int("Take a JPEG screenshot this many ms after the last tap to catch click animations (range 0-2000); omit for no image"),
+                "snapshot_max_size" to Schema.int("Snapshot longest side in pixels (default 1024, range 256-2048)"),
+                "snapshot_quality" to Schema.int("Snapshot JPEG quality 30-95 (default 50)"),
                 required = listOf("points"),
             ),
         ) { c ->
@@ -300,6 +306,9 @@ class AndroidTools(private val app: App) {
             validatePoints(points, size.x, size.y)
             val interval = (c.int("interval_ms") ?: 150).toLong().coerceIn(0, 2000)
             val waitMs = (c.int("wait_ms") ?: 0).toLong().coerceIn(0, 5000)
+            val snapshotMs = c.int("snapshot_ms")?.coerceIn(0, 2000)
+            val snapshotMax = (c.int("snapshot_max_size") ?: 1024).coerceIn(256, 2048)
+            val snapshotQuality = (c.int("snapshot_quality") ?: 50).coerceIn(30, 95)
             val start = SystemClock.uptimeMillis()
             var applied = 0
             for ((i, p) in points.withIndex()) {
@@ -332,6 +341,20 @@ class AndroidTools(private val app: App) {
                 applied++
                 if (i < points.lastIndex && interval > 0) delay(interval)
             }
+            var snapshot: Pair<String, String>? = null
+            if (snapshotMs != null) {
+                if (snapshotMs > 0) delay(snapshotMs.toLong())
+                if (!c.isCancelled) {
+                    val bmp = svc.screenshot()
+                    try {
+                        val (iw, ih) = scaledSize(bmp.width, bmp.height, snapshotMax)
+                        val jpeg = withContext(Dispatchers.Default) { encode(bmp, snapshotMax, snapshotQuality) }
+                        snapshot = jpeg to screenshotMetadata(ImageRegion(0, 0, bmp.width, bmp.height), iw, ih)
+                    } finally {
+                        bmp.recycle()
+                    }
+                }
+            }
             if (waitMs > 0) {
                 // Stop waiting for the screen as soon as the client cancels; every tap was already applied.
                 val until = SystemClock.uptimeMillis() + waitMs
@@ -341,7 +364,20 @@ class AndroidTools(private val app: App) {
                     delay(minOf(left, 100L))
                 }
             }
-            settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
+            val result = settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
+            val snap = snapshot
+            if (snap == null) {
+                result
+            } else {
+                val summary = result.content.filterIsInstance<ToolResult.Text>().joinToString("\n") { it.text }
+                ToolResult(
+                    listOf(
+                        ToolResult.Text("$summary Snapshot: +${snapshotMs}ms after the last tap."),
+                        ToolResult.Image(snap.first, "image/jpeg"),
+                        ToolResult.Text(snap.second),
+                    ),
+                )
+            }
         },
 
         ToolDef(
