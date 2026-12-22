@@ -12,12 +12,15 @@ import io.github.droidmcp.mcp.GestureTimeoutException
 import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolError
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.coroutineContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -101,7 +104,7 @@ class PilotService : AccessibilityService() {
         repeat(3) { attempt ->
             if (call?.isCancelled == true) throw ToolCancelledException()
             try {
-                return screenshotOnce()
+                return screenshotOnce(call)
             } catch (e: RetryableScreenshot) {
                 val wait = 350L * (attempt + 1) // system allows ~1 screenshot per 333 ms
                 if (call == null) {
@@ -122,56 +125,71 @@ class PilotService : AccessibilityService() {
 
     private class RetryableScreenshot : Exception()
 
-    private suspend fun screenshotOnce(): Bitmap {
+    private suspend fun screenshotOnce(call: ToolCall?): Bitmap {
         val delivered = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
-        val bitmap = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
-            suspendCancellableCoroutine { c ->
-                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-                    override fun onSuccess(result: ScreenshotResult) {
-                        val hb = result.hardwareBuffer
-                        val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
-                        hb.close()
-                        if (bmp == null) {
-                            if (c.isActive) c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
-                            return
+        val watcher = java.util.concurrent.atomic.AtomicReference<kotlinx.coroutines.Job?>(null)
+        val watchScope = CoroutineScope(coroutineContext)
+        try {
+            val bitmap = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+                suspendCancellableCoroutine { c ->
+                    if (call != null) {
+                        // Cancel only this capture when the client cancels; the caller can still report applied taps.
+                        val job = watchScope.launch {
+                            while (!call.isCancelled && c.isActive) delay(50)
+                            if (call.isCancelled && c.isActive) c.resumeWithException(ToolCancelledException())
                         }
-                        if (!c.isActive) {
-                            bmp.recycle()
-                            return
-                        }
-                        // Track ownership until delivery succeeds; recycle on cancellation/timeout.
-                        delivered.set(bmp)
-                        c.resume(bmp) { _, _, _ ->
-                            if (delivered.compareAndSet(bmp, null)) bmp.recycle()
-                        }
+                        watcher.set(job)
+                        c.invokeOnCancellation { job.cancel() }
                     }
+                    takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                        override fun onSuccess(result: ScreenshotResult) {
+                            val hb = result.hardwareBuffer
+                            val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
+                            hb.close()
+                            if (bmp == null) {
+                                if (c.isActive) c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
+                                return
+                            }
+                            if (!c.isActive) {
+                                bmp.recycle()
+                                return
+                            }
+                            // Track ownership until delivery succeeds; recycle on cancellation/timeout.
+                            delivered.set(bmp)
+                            c.resume(bmp) { _, _, _ ->
+                                if (delivered.compareAndSet(bmp, null)) bmp.recycle()
+                            }
+                        }
 
-                    override fun onFailure(errorCode: Int) {
-                        if (!c.isActive) return
-                        val err: Throwable = when (errorCode) {
-                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> RetryableScreenshot()
-                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> ToolError(
-                                "Screenshot blocked: the app on screen is marked secure (FLAG_SECURE). " +
-                                    "Use get_screen instead; the element list usually still works.",
-                            )
-                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
-                                ToolError("Screenshot failed: the accessibility service lacks screenshot access")
-                            else -> ToolError("Screenshot failed (error code $errorCode)")
+                        override fun onFailure(errorCode: Int) {
+                            if (!c.isActive) return
+                            val err: Throwable = when (errorCode) {
+                                ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> RetryableScreenshot()
+                                ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> ToolError(
+                                    "Screenshot blocked: the app on screen is marked secure (FLAG_SECURE). " +
+                                        "Use get_screen instead; the element list usually still works.",
+                                )
+                                ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                    ToolError("Screenshot failed: the accessibility service lacks screenshot access")
+                                else -> ToolError("Screenshot failed (error code $errorCode)")
+                            }
+                            c.resumeWithException(err)
                         }
-                        c.resumeWithException(err)
-                    }
-                })
+                    })
+                }
             }
+            if (bitmap == null) {
+                // The outer timeout may discard a value delivered at the boundary; recycle our copy if so.
+                delivered.getAndSet(null)?.recycle()
+                throw ToolError(
+                    "Screenshot timed out after ${SCREENSHOT_TIMEOUT_MS / 1000}s: the screen may be off or locked",
+                )
+            }
+            delivered.set(null) // ownership transfers to the caller
+            return bitmap
+        } finally {
+            watcher.get()?.cancel()
         }
-        if (bitmap == null) {
-            // The outer timeout may discard a value delivered at the boundary; recycle our copy if so.
-            delivered.getAndSet(null)?.recycle()
-            throw ToolError(
-                "Screenshot timed out after ${SCREENSHOT_TIMEOUT_MS / 1000}s: the screen may be off or locked",
-            )
-        }
-        delivered.set(null) // ownership transfers to the caller
-        return bitmap
     }
 
     companion object {

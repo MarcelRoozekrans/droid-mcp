@@ -389,7 +389,7 @@ class AndroidTools(private val app: App) {
             }
             val result = settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
             val summary = result.content.filterIsInstance<ToolResult.Text>().joinToString("\n") { it.text }
-            val snap = snapshot
+            val snap = if (c.isCancelled) null else snapshot
             val warning = snapshotWarning
             when {
                 snap != null -> ToolResult(
