@@ -133,7 +133,7 @@ class AndroidTools(private val app: App) {
                 "max_size" to Schema.int("Longest side in pixels of the returned image (default 1024, max 2048); applies after cropping"),
                 "quality" to Schema.int("JPEG quality 30-95 (default 70)"),
                 "mark_elements" to Schema.bool("Draw interactive element refs onto the screenshot (default false)"),
-                "region" to Schema.str("Crop area in device pixels as x,y,w,h before scaling; cannot be combined with only_changed"),
+                "region" to Schema.str("Crop area in device pixels as x,y,w,h before scaling; clamped to the screen and cannot be combined with only_changed"),
                 "only_changed" to Schema.bool("Crop to what changed since this MCP session's previous full screenshot (text-only when unchanged); default false"),
             ),
             readOnly = true,

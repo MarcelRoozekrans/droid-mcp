@@ -58,7 +58,7 @@ model turn.
 | `max_size` | int | 1024 | Longest side of the returned image in pixels, 256–2048; applies after cropping. |
 | `quality` | int | 70 | JPEG quality, 30–95. |
 | `mark_elements` | bool | false | Draws a box and its ref on every interactive element, and also returns the matching element list. This takes a fresh snapshot, so earlier refs become stale. |
-| `region` | string | none | Crop area in device pixels as `x,y,w,h` before scaling. Keeps the panel you need sharp at the same token budget. Cannot be combined with `only_changed`. |
+| `region` | string | none | Crop area in device pixels as `x,y,w,h` before scaling. Keeps the panel you need sharp at the same token budget. Clamped to the screen: partly off-screen edges are trimmed and the metadata `region` reports the actual crop; a rectangle that does not overlap the screen is an error. Cannot be combined with `only_changed`. |
 | `only_changed` | bool | false | Compare a 4px average-luma grid with this MCP session's previous full screenshot and crop to the changed area (expanded by 24 device px). Returns text-only `{"changed":false}` with no image when nothing changed. The first call for a session (or a sessionless call) returns the full frame with `"baseline":"first"` or `"baseline":"none"`. |
 
 When an image is cropped (by `region` or `only_changed`), the result includes one JSON text line with
@@ -78,6 +78,10 @@ to read only the panel; or `screenshot({ only_changed: true, max_size: 512, qual
 small changed area (or just `{"changed":false}`).
 
 Apps that set `FLAG_SECURE` return an error instead of an image. Use `get_screen` for those.
+
+If the display turns off or locks, the accessibility screenshot callback is bounded at 5 s and a
+gesture callback at 10 s; the call returns a clear timeout `ToolError` instead of holding the tool
+mutex. Unlock the phone and retry.
 
 ### `screen_state`
 Compact text state of the screen. Read-only, no image returned. Poll it between taps or after `tap_many`
