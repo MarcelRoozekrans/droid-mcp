@@ -36,6 +36,14 @@ internal fun tapDeniedMessage(denial: String, x: Int, y: Int, applied: Int, tota
 internal fun tapCancelledMessage(x: Int, y: Int, applied: Int, total: Int): String =
     "Tap batch cancelled before point $x,$y after $applied of $total taps were applied."
 
+/**
+ * Error message when a submitted gesture's callback times out. The completed taps stay counted;
+ * the outstanding point was accepted by Android but its outcome is unknown, not cancelled.
+ */
+internal fun tapTimedOutMessage(x: Int, y: Int, completed: Int, total: Int): String =
+    "Tap gesture timed out at point $x,$y after $completed of $total taps completed. This point's outcome is unknown " +
+        "(it may still be applied); the remaining taps were not sent. Check the screen before retrying."
+
 /** Rejects any point outside a screen of [width] x [height], before the first tap is dispatched. */
 internal fun validatePoints(points: List<Pair<Int, Int>>, width: Int, height: Int) {
     points.forEach { (x, y) ->

@@ -8,6 +8,7 @@ import android.hardware.display.DisplayManager
 import android.os.SystemClock
 import android.view.Display
 import android.view.accessibility.AccessibilityEvent
+import io.github.droidmcp.mcp.GestureTimeoutException
 import io.github.droidmcp.mcp.ToolCall
 import io.github.droidmcp.mcp.ToolCancelledException
 import io.github.droidmcp.mcp.ToolError
@@ -16,6 +17,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
@@ -73,19 +75,26 @@ class PilotService : AccessibilityService() {
         }
     }
 
-    suspend fun gesture(g: GestureDescription, call: ToolCall? = null): Boolean = suspendCancellableCoroutine { c ->
-        val callback = object : GestureResultCallback() {
-            override fun onCompleted(d: GestureDescription?) { if (c.isActive) c.resume(true) }
-            override fun onCancelled(d: GestureDescription?) { if (c.isActive) c.resume(false) }
+    suspend fun gesture(g: GestureDescription, call: ToolCall? = null): Boolean {
+        val completed = withTimeoutOrNull(GESTURE_TIMEOUT_MS) {
+            suspendCancellableCoroutine { c ->
+                val callback = object : GestureResultCallback() {
+                    override fun onCompleted(d: GestureDescription?) { if (c.isActive) c.resume(true) }
+                    override fun onCancelled(d: GestureDescription?) { if (c.isActive) c.resume(false) }
+                }
+                // Submission is ordered against `cancel()`: when the call is cancelled first, no gesture is
+                // dispatched; when dispatchGesture runs first, the tap counts as already sent.
+                val dispatched = if (call == null) dispatchGesture(g, callback, null)
+                else call.ifActive { dispatchGesture(g, callback, null) }
+                when {
+                    dispatched == null -> if (c.isActive) c.resumeWithException(ToolCancelledException())
+                    !dispatched && c.isActive -> c.resume(false)
+                }
+            }
         }
-        // Submission is ordered against `cancel()`: when the call is cancelled first, no gesture is
-        // dispatched; when dispatchGesture runs first, the tap counts as already sent.
-        val dispatched = if (call == null) dispatchGesture(g, callback, null)
-        else call.ifActive { dispatchGesture(g, callback, null) }
-        when {
-            dispatched == null -> if (c.isActive) c.resumeWithException(ToolCancelledException())
-            !dispatched && c.isActive -> c.resume(false)
-        }
+        return completed ?: throw GestureTimeoutException(
+            "Gesture timed out after ${GESTURE_TIMEOUT_MS / 1000}s: the screen may be off or locked",
+        )
     }
 
     suspend fun screenshot(): Bitmap {
@@ -101,33 +110,62 @@ class PilotService : AccessibilityService() {
 
     private class RetryableScreenshot : Exception()
 
-    private suspend fun screenshotOnce(): Bitmap = suspendCancellableCoroutine { c ->
-        takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
-            override fun onSuccess(result: ScreenshotResult) {
-                val hb = result.hardwareBuffer
-                val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
-                hb.close()
-                if (bmp != null) c.resume(bmp)
-                else c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
-            }
+    private suspend fun screenshotOnce(): Bitmap {
+        val delivered = java.util.concurrent.atomic.AtomicReference<Bitmap?>(null)
+        val bitmap = withTimeoutOrNull(SCREENSHOT_TIMEOUT_MS) {
+            suspendCancellableCoroutine { c ->
+                takeScreenshot(Display.DEFAULT_DISPLAY, mainExecutor, object : TakeScreenshotCallback {
+                    override fun onSuccess(result: ScreenshotResult) {
+                        val hb = result.hardwareBuffer
+                        val bmp = Bitmap.wrapHardwareBuffer(hb, result.colorSpace)?.copy(Bitmap.Config.ARGB_8888, true)
+                        hb.close()
+                        if (bmp == null) {
+                            if (c.isActive) c.resumeWithException(ToolError("Screenshot failed: could not decode buffer"))
+                            return
+                        }
+                        if (!c.isActive) {
+                            bmp.recycle()
+                            return
+                        }
+                        // Track ownership until delivery succeeds; recycle on cancellation/timeout.
+                        delivered.set(bmp)
+                        c.resume(bmp) { _, _, _ ->
+                            if (delivered.compareAndSet(bmp, null)) bmp.recycle()
+                        }
+                    }
 
-            override fun onFailure(errorCode: Int) {
-                val err: Throwable = when (errorCode) {
-                    ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> RetryableScreenshot()
-                    ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> ToolError(
-                        "Screenshot blocked: the app on screen is marked secure (FLAG_SECURE). " +
-                            "Use get_screen instead; the element list usually still works.",
-                    )
-                    ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
-                        ToolError("Screenshot failed: the accessibility service lacks screenshot access")
-                    else -> ToolError("Screenshot failed (error code $errorCode)")
-                }
-                c.resumeWithException(err)
+                    override fun onFailure(errorCode: Int) {
+                        if (!c.isActive) return
+                        val err: Throwable = when (errorCode) {
+                            ERROR_TAKE_SCREENSHOT_INTERVAL_TIME_SHORT -> RetryableScreenshot()
+                            ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> ToolError(
+                                "Screenshot blocked: the app on screen is marked secure (FLAG_SECURE). " +
+                                    "Use get_screen instead; the element list usually still works.",
+                            )
+                            ERROR_TAKE_SCREENSHOT_NO_ACCESSIBILITY_ACCESS ->
+                                ToolError("Screenshot failed: the accessibility service lacks screenshot access")
+                            else -> ToolError("Screenshot failed (error code $errorCode)")
+                        }
+                        c.resumeWithException(err)
+                    }
+                })
             }
-        })
+        }
+        if (bitmap == null) {
+            // The outer timeout may discard a value delivered at the boundary; recycle our copy if so.
+            delivered.getAndSet(null)?.recycle()
+            throw ToolError(
+                "Screenshot timed out after ${SCREENSHOT_TIMEOUT_MS / 1000}s: the screen may be off or locked",
+            )
+        }
+        delivered.set(null) // ownership transfers to the caller
+        return bitmap
     }
 
     companion object {
+        /** Upper bounds so a callback that never fires cannot hold the MCP tool mutex forever. */
+        private const val GESTURE_TIMEOUT_MS = 10_000L
+        private const val SCREENSHOT_TIMEOUT_MS = 5_000L
         @Volatile var instance: PilotService? = null; private set
 
         private val _events = MutableSharedFlow<Unit>(
