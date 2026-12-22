@@ -286,15 +286,17 @@ class AndroidTools(private val app: App) {
                 "at most 100; every point is bounds-checked before the first tap. Like tap, each point asks " +
                 "the owner for confirmation when the element at that position has a sensitive label. " +
                 "Each tap is a short gesture, spaced by interval_ms; wait_ms adds a pause after the last tap. " +
-                "Set snapshot_ms to take one JPEG that many ms after the last tap completes (before wait_ms " +
+                "Set snapshot_ms to request one JPEG that many ms after the last tap completes (before wait_ms " +
                 "and the settle wait) to catch click animations or verify where the tap landed; the reply then " +
-                "also has region/image/scale_x/scale_y metadata and the snapshot does not change the screenshot " +
-                "only_changed baseline. Returns once the screen has settled.",
+                "also has region/image/scale_x/scale_y metadata and both requested and measured timing. The " +
+                "snapshot does not change the screenshot only_changed baseline; if it fails after the taps " +
+                "completed, the reply still reports the completed taps with a snapshot warning. Returns once " +
+                "the screen has settled.",
             inputSchema = Schema.obj(
                 "points" to Schema.str("Points as x,y pairs separated by ';' or newlines, e.g. \"380,2428;380,2428\""),
                 "interval_ms" to Schema.int("Pause between taps (default 150, range 0-2000)"),
                 "wait_ms" to Schema.int("Extra pause after the last tap, before settling (default 0, range 0-5000)"),
-                "snapshot_ms" to Schema.int("Take a JPEG screenshot this many ms after the last tap to catch click animations (range 0-2000); omit for no image"),
+                "snapshot_ms" to Schema.int("Requested delay in ms after the last tap before taking one snapshot JPEG to catch click animations (range 0-2000); omit for no image"),
                 "snapshot_max_size" to Schema.int("Snapshot longest side in pixels (default 1024, range 256-2048)"),
                 "snapshot_quality" to Schema.int("Snapshot JPEG quality 30-95 (default 50)"),
                 required = listOf("points"),
@@ -341,17 +343,38 @@ class AndroidTools(private val app: App) {
                 applied++
                 if (i < points.lastIndex && interval > 0) delay(interval)
             }
+            val lastTapAt = SystemClock.uptimeMillis()
             var snapshot: Pair<String, String>? = null
+            var snapshotElapsedMs = 0L
+            var snapshotWarning: String? = null
             if (snapshotMs != null) {
-                if (snapshotMs > 0) delay(snapshotMs.toLong())
+                // Poll the cancel flag so a cancelled call releases the tool mutex promptly.
+                val snapshotAt = lastTapAt + snapshotMs
+                while (!c.isCancelled) {
+                    val left = snapshotAt - SystemClock.uptimeMillis()
+                    if (left <= 0) break
+                    delay(minOf(left, 100L))
+                }
                 if (!c.isCancelled) {
-                    val bmp = svc.screenshot()
                     try {
-                        val (iw, ih) = scaledSize(bmp.width, bmp.height, snapshotMax)
-                        val jpeg = withContext(Dispatchers.Default) { encode(bmp, snapshotMax, snapshotQuality) }
-                        snapshot = jpeg to screenshotMetadata(ImageRegion(0, 0, bmp.width, bmp.height), iw, ih)
-                    } finally {
-                        bmp.recycle()
+                        val bmp = svc.screenshot(c)
+                        snapshotElapsedMs = SystemClock.uptimeMillis() - lastTapAt
+                        try {
+                            // Skip encoding if cancellation arrived during capture.
+                            if (!c.isCancelled) {
+                                val (iw, ih) = scaledSize(bmp.width, bmp.height, snapshotMax)
+                                val jpeg = withContext(Dispatchers.Default) { encode(bmp, snapshotMax, snapshotQuality) }
+                                if (!c.isCancelled) {
+                                    snapshot = jpeg to screenshotMetadata(ImageRegion(0, 0, bmp.width, bmp.height), iw, ih)
+                                }
+                            }
+                        } finally {
+                            bmp.recycle()
+                        }
+                    } catch (e: ToolCancelledException) {
+                        // Client cancelled during capture; the taps already completed, so skip the image.
+                    } catch (e: ToolError) {
+                        snapshotWarning = e.message ?: "snapshot capture failed"
                     }
                 }
             }
@@ -365,18 +388,25 @@ class AndroidTools(private val app: App) {
                 }
             }
             val result = settled(svc, "Tapped ${points.size} point(s) in ${SystemClock.uptimeMillis() - start}ms")
+            val summary = result.content.filterIsInstance<ToolResult.Text>().joinToString("\n") { it.text }
             val snap = snapshot
-            if (snap == null) {
-                result
-            } else {
-                val summary = result.content.filterIsInstance<ToolResult.Text>().joinToString("\n") { it.text }
-                ToolResult(
+            val warning = snapshotWarning
+            when {
+                snap != null -> ToolResult(
                     listOf(
-                        ToolResult.Text("$summary Snapshot: +${snapshotMs}ms after the last tap."),
+                        ToolResult.Text(
+                            "$summary Snapshot: requested +${snapshotMs}ms after the last tap; " +
+                                "received +${snapshotElapsedMs}ms after it.",
+                        ),
                         ToolResult.Image(snap.first, "image/jpeg"),
                         ToolResult.Text(snap.second),
                     ),
                 )
+                warning != null -> ToolResult.text(
+                    "$summary Snapshot failed after all ${points.size} tap(s) completed: $warning. " +
+                        "The taps were applied; only the snapshot failed, so do not repeat them.",
+                )
+                else -> result
             }
         },
 

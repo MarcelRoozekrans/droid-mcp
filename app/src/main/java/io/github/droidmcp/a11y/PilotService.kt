@@ -97,14 +97,26 @@ class PilotService : AccessibilityService() {
         )
     }
 
-    suspend fun screenshot(): Bitmap {
+    suspend fun screenshot(call: ToolCall? = null): Bitmap {
         repeat(3) { attempt ->
+            if (call?.isCancelled == true) throw ToolCancelledException()
             try {
                 return screenshotOnce()
             } catch (e: RetryableScreenshot) {
-                delay(350L * (attempt + 1)) // system allows ~1 screenshot per 333 ms
+                val wait = 350L * (attempt + 1) // system allows ~1 screenshot per 333 ms
+                if (call == null) {
+                    delay(wait)
+                } else {
+                    val until = SystemClock.uptimeMillis() + wait
+                    while (!call.isCancelled) {
+                        val left = until - SystemClock.uptimeMillis()
+                        if (left <= 0) break
+                        delay(minOf(left, 100L))
+                    }
+                }
             }
         }
+        if (call?.isCancelled == true) throw ToolCancelledException()
         throw ToolError("Screenshot failed: rate limited by the system, try again")
     }
 

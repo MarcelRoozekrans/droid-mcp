@@ -123,7 +123,7 @@ Asks for confirmation when the target's label matches the sensitive pattern (see
 | `points` | string | required | Screen points as `x,y` pairs separated by `;` or newlines, at most 100. |
 | `interval_ms` | int | 150 | Pause between taps, 0–2000. |
 | `wait_ms` | int | 0 | Extra pause after the last tap before the screen settle check, 0–5000. |
-| `snapshot_ms` | int | none | Take one JPEG screenshot this many ms after the last tap completes, 0–2000. Omit for no image. |
+| `snapshot_ms` | int | none | Requested delay in ms after the last tap completes before taking one snapshot JPEG, 0–2000. Omit for no image. |
 | `snapshot_max_size` | int | 1024 | Snapshot longest side in pixels, 256–2048. |
 | `snapshot_quality` | int | 50 | Snapshot JPEG quality, 30–95. |
 
@@ -134,13 +134,17 @@ label. A denied confirmation names the point and how many taps were already appl
 no-retry instruction. A gesture Android cancels returns a gesture-cancelled error with the point and the
 number of completed taps; a submitted but Android-cancelled tap is not counted in `applied`.
 
-With `snapshot_ms`, the call captures one full-frame JPEG that many milliseconds after the last tap
+With `snapshot_ms`, the call requests one full-frame JPEG that many milliseconds after the last tap
 completes (before `wait_ms` and the settle wait) and returns it with the same `region`/`image`/
 `scale_x`/`scale_y` text line as `screenshot`; this can catch click animations and verify where a tap
-landed. The snapshot is independent of the per-session `only_changed` baseline. If another screenshot
-was taken within the system's ~333 ms minimum interval, the capture retries after a short delay, so a
-very short animation may be missed; avoid a `screenshot` call in the same `execute` right before the
-tap.
+landed. The summary reports the requested delay and the measured time from the last tap to the
+returned frame, because the system's ~333 ms minimum screenshot interval can add a retry delay; avoid a
+`screenshot` call in the same `execute` right before the tap if you need a short animation. If the
+snapshot fails after the taps completed (for example a secure window, timeout or rate limit), the call
+still settles and reports all completed taps plus a separate snapshot warning, so the taps must not be
+repeated. The snapshot is independent of the per-session `only_changed` baseline. Cancellation is
+polled during the snapshot delay, retry backoff, capture and encoding; a cancelled call skips the
+image but still reports the applied taps.
 
 `notifications/cancelled` stops the remaining taps only when the call has an MCP session; sessionless
 calls cannot be cancelled by a notification. For a session-backed call, cancellation stops the batch
