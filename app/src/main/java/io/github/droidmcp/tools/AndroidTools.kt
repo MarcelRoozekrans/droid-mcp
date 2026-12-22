@@ -124,9 +124,11 @@ class AndroidTools(private val app: App) {
                 "(images, maps, games, charts). Use region=\"x,y,w,h\" (device pixels) to crop to the panel or area " +
                 "you need before scaling; a cropped image stays sharper at the same max_size and costs fewer tokens. " +
                 "Use only_changed=true to crop to the area that changed since this MCP session's previous full " +
-                "screenshot, or get text-only {\"changed\":false} when nothing changed. When an image is cropped the " +
-                "result includes a JSON line with region, image size and scale_x/scale_y (device_x = region_x + " +
-                "px / scale_x, device_y = region_y + py / scale_y). only_changed advances the session baseline; if " +
+                "screenshot, or get text-only {\"changed\":false} when nothing changed. Every image reply " +
+                "includes a JSON line with region, image size and scale_x/scale_y (device_x = region_x + " +
+                "px / scale_x, device_y = region_y + py / scale_y); a full frame reports region " +
+                "\"0,0,screenW,screenH\", so use these ratios rather than assuming a factor across max_size tiers. " +
+                "only_changed advances the session baseline; if " +
                 "a reply is lost or encoding fails, request a full screenshot (omit only_changed) to restore the " +
                 "complete current view. With mark_elements=true, element refs are drawn on the image and the " +
                 "matching element list is returned too (a fresh snapshot, so earlier refs become stale).",
@@ -207,20 +209,11 @@ class AndroidTools(private val app: App) {
             if (baseKey != null && baselineToStore != null) storeBaseline(baseKey, baselineToStore)
             if (pendingSnap != null) Screen.publish(pendingSnap)
             val content = mutableListOf<ToolResult.Content>(ToolResult.Image(jpeg, "image/jpeg"))
-            if (r != null || changedFlag != null) {
-                val parts = ArrayList<String>()
-                if (r != null) {
-                    val (iw, ih) = scaledSize(r.w, r.h, maxSize)
-                    parts += "\"region\":\"${r.x},${r.y},${r.w},${r.h}\""
-                    parts += "\"image\":\"${iw}x${ih}\""
-                    parts += "\"scale_x\":${iw.toDouble() / r.w}"
-                    parts += "\"scale_y\":${ih.toDouble() / r.h}"
-                }
-                if (changedFlag != null) parts += "\"changed\":$changedFlag"
-                changedCells?.let { parts += "\"cells\":$it" }
-                baselineNote?.let { parts += "\"baseline\":\"$it\"" }
-                content += ToolResult.Text("{" + parts.joinToString(",") + "}")
-            }
+            val metaRegion = r ?: ImageRegion(0, 0, fullW, fullH)
+            val (iw, ih) = scaledSize(metaRegion.w, metaRegion.h, maxSize)
+            content += ToolResult.Text(
+                screenshotMetadata(metaRegion, iw, ih, changedFlag, changedCells, baselineNote),
+            )
             if (pendingSnap != null) content += ToolResult.Text(pendingSnap.text)
             ToolResult(content)
         },
