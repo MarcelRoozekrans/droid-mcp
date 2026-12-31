@@ -146,6 +146,23 @@ repeated. The snapshot is independent of the per-session `only_changed` baseline
 polled during the snapshot delay, retry backoff, capture and encoding; a cancelled call skips the
 image but still reports the applied taps.
 
+### `tap_area`
+| Argument | Type | Default | |
+|---|---|---|---|
+| `region` | string | required | Target box in device pixels as `x,y,w,h`; clamped to the screen. |
+| `pattern` | string | `center` | `center` taps the exact midpoint; `plus` taps the midpoint plus four quarter-offset points inside the box. |
+| `interval_ms` | int | 200 | Pause between taps, 0–2000. |
+| `wait_ms` | int | 600 | Extra pause after the last tap before settling, 0–5000. |
+
+Taps the middle of a device-pixel rectangle, or a 5-point plus cluster inside it. Use it after a tight
+screenshot crop around a target (a present box, building, large icon): pass the target's solid-body box
+as `region`; `center` taps its exact midpoint so the caller does not have to compute the center, and
+`plus` adds four points at quarter-width/height offsets for large map objects whose coordinate estimate
+is uncertain by ±20–30 px. Duplicate points are removed (a tiny box still taps once per unique spot).
+Never use `plus` on action buttons, tabs, popups or small controls, where repeated taps can double-fire
+or hit the next panel. It uses the same per-point sensitive-target confirmation, cancellation and
+gesture-timeout accounting as `tap_many` and reports the region and center coordinate in its result.
+
 `notifications/cancelled` stops the remaining taps only when the call has an MCP session; sessionless
 calls cannot be cancelled by a notification. For a session-backed call, cancellation stops the batch
 before the next tap is dispatched and the error names the next point and how many completed taps were
