@@ -60,6 +60,41 @@ class AndroidTools(private val app: App) {
         return ToolResult.text("$what. Foreground app: ${svc.foregroundPackage() ?: "unknown"}. Call get_screen to see the result.")
     }
 
+    /** Applies one short tap gesture per point, with the same guard/cancel/timeout accounting as tap_many. */
+    private suspend fun runTaps(svc: PilotService, points: List<Pair<Int, Int>>, interval: Long, c: ToolCall) {
+        var applied = 0
+        for ((i, p) in points.withIndex()) {
+            if (c.isCancelled) {
+                throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+            }
+            // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
+            Screen.nodeAt(svc, p.first, p.second)?.let { node ->
+                try {
+                    guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()), c)
+                } catch (e: ToolCancelledException) {
+                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+                } catch (e: ToolError) {
+                    throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
+                }
+            }
+            val delivered = try {
+                // Submission is ordered against cancel in PilotService.gesture.
+                Actions.tapAt(svc, p.first, p.second, call = c)
+            } catch (e: ToolCancelledException) {
+                throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
+            } catch (e: GestureTimeoutException) {
+                throw ToolError(tapTimedOutMessage(p.first, p.second, applied, points.size))
+            }
+            if (!delivered) {
+                throw ToolError(
+                    "Tap gesture was cancelled at point ${p.first},${p.second} after $applied of ${points.size} taps",
+                )
+            }
+            applied++
+            if (i < points.lastIndex && interval > 0) delay(interval)
+        }
+    }
+
     /** Raw key injection runs through Shizuku, so it needs the same opt-in as the shell tool. */
     private fun requireShellOptIn(what: String) {
         if (!app.prefs.shellEnabled) {
@@ -312,37 +347,7 @@ class AndroidTools(private val app: App) {
             val snapshotMax = (c.int("snapshot_max_size") ?: 1024).coerceIn(256, 2048)
             val snapshotQuality = (c.int("snapshot_quality") ?: 50).coerceIn(30, 95)
             val start = SystemClock.uptimeMillis()
-            var applied = 0
-            for ((i, p) in points.withIndex()) {
-                if (c.isCancelled) {
-                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
-                }
-                // Same sensitive-target check as tap(x,y); re-check each point because earlier taps change the screen.
-                Screen.nodeAt(svc, p.first, p.second)?.let { node ->
-                    try {
-                        guard.confirmIfSensitive("tap", Screen.labelOf(node), appLabel(node.packageName?.toString()), c)
-                    } catch (e: ToolCancelledException) {
-                        throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
-                    } catch (e: ToolError) {
-                        throw ToolError(tapDeniedMessage(e.message ?: AndroidGate.DENIED, p.first, p.second, applied, points.size))
-                    }
-                }
-                val delivered = try {
-                    // Submission is ordered against cancel in PilotService.gesture.
-                    Actions.tapAt(svc, p.first, p.second, call = c)
-                } catch (e: ToolCancelledException) {
-                    throw ToolError(tapCancelledMessage(p.first, p.second, applied, points.size))
-                } catch (e: GestureTimeoutException) {
-                    throw ToolError(tapTimedOutMessage(p.first, p.second, applied, points.size))
-                }
-                if (!delivered) {
-                    throw ToolError(
-                        "Tap gesture was cancelled at point ${p.first},${p.second} after $applied of ${points.size} taps",
-                    )
-                }
-                applied++
-                if (i < points.lastIndex && interval > 0) delay(interval)
-            }
+            runTaps(svc, points, interval, c)
             val lastTapAt = SystemClock.uptimeMillis()
             var snapshot: Pair<String, String>? = null
             var snapshotElapsedMs = 0L
@@ -408,6 +413,49 @@ class AndroidTools(private val app: App) {
                 )
                 else -> result
             }
+        },
+
+        ToolDef(
+            name = "tap_area",
+            title = "Tap an area center or plus cluster",
+            description = "Tap the middle of a device-pixel rectangle, or a 5-point plus cluster inside it. " +
+                "Use with a tight screenshot crop around a target (presents, buildings, large icons): pass " +
+                "region=\"x,y,w,h\" as the target's solid-body box. pattern=center taps its exact midpoint; " +
+                "pattern=plus taps the midpoint plus four points at quarter-width/height offsets, for large " +
+                "map objects where the estimate is uncertain. Never use plus on action buttons, tabs, popups " +
+                "or small controls. Same sensitive-target confirmation, cancellation and timeout rules as tap_many.",
+            inputSchema = Schema.obj(
+                "region" to Schema.str("Target box in device pixels as x,y,w,h; clamped to the screen"),
+                "pattern" to Schema.str("center (default) or plus", listOf("center", "plus")),
+                "interval_ms" to Schema.int("Pause between taps (default 200, range 0-2000)"),
+                "wait_ms" to Schema.int("Extra pause after the last tap, before settling (default 600, range 0-5000)"),
+                required = listOf("region"),
+            ),
+        ) { c ->
+            val svc = PilotService.require()
+            val size = svc.screenSize()
+            val region = parseRegion(c.requireString("region"), size.x, size.y)
+            val pattern = c.string("pattern")?.lowercase() ?: "center"
+            val interval = (c.int("interval_ms") ?: 200).toLong().coerceIn(0, 2000)
+            val waitMs = (c.int("wait_ms") ?: 600).toLong().coerceIn(0, 5000)
+            val points = areaTapPoints(region, pattern)
+            val start = SystemClock.uptimeMillis()
+            runTaps(svc, points, interval, c)
+            if (waitMs > 0) {
+                val until = SystemClock.uptimeMillis() + waitMs
+                while (!c.isCancelled) {
+                    val left = until - SystemClock.uptimeMillis()
+                    if (left <= 0) break
+                    delay(minOf(left, 100L))
+                }
+            }
+            val cx = region.x + region.w / 2
+            val cy = region.y + region.h / 2
+            settled(
+                svc,
+                "Tapped ${points.size} point(s) ($pattern) in ${region.x},${region.y},${region.w},${region.h} " +
+                    "at center $cx,$cy in ${SystemClock.uptimeMillis() - start}ms",
+            )
         },
 
         ToolDef(
